@@ -1,0 +1,19 @@
+[package]
+name = "teen"
+version = "0.1.0"
+edition = "2021"
+description = "TEEN-UTF8 — topological energy-equilibrium network, byte-level UTF-8 sequence model (Rust + WebGPU; Phase A = CPU reference backend, Phase B = wgpu GPU backend)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.8.5"
+rand_chacha = "0.3.1"
+# Phase B: WebGPU backend (compute-only; kernels in src/backend/shaders/*.wgsl).
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+# Same WGSL front-end wgpu 24 uses internally: parses+validates teen.wgsl at
+# build/first-use so shader errors surface with clear diagnostics even on
+# machines without a GPU adapter (and in adapter-less CI test runs).
+naga = { version = "24", features = ["wgsl-in"] }
