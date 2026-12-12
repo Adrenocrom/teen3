@@ -4,12 +4,12 @@
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-use teen::backend::cpu::CpuBackend;
-use teen::backend::{Backend, EvolveReport, MatrixSnapshot};
-use teen::config::{EvolveParams, SimConfig};
-use teen::data::ByteSampler;
-use teen::engine::Trainer;
-use teen::topology::{init_graph, Topology};
+use teen3::backend::cpu::CpuBackend;
+use teen3::backend::{Backend, EvolveReport, MatrixSnapshot};
+use teen3::config::{EvolveParams, SimConfig};
+use teen3::data::ByteSampler;
+use teen3::engine::Trainer;
+use teen3::topology::{init_graph, Topology};
 
 fn cfg_micro() -> SimConfig {
     SimConfig {

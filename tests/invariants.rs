@@ -6,12 +6,12 @@ mod common;
 use common::check_invariants;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
-use teen::backend::cpu::CpuBackend;
-use teen::backend::{Backend, MatrixSnapshot};
-use teen::config::SimConfig;
-use teen::data::ByteSampler;
-use teen::engine::Trainer;
-use teen::topology::init_graph;
+use teen3::backend::cpu::CpuBackend;
+use teen3::backend::{Backend, MatrixSnapshot};
+use teen3::config::SimConfig;
+use teen3::data::ByteSampler;
+use teen3::engine::Trainer;
+use teen3::topology::init_graph;
 
 fn small_cfg() -> SimConfig {
     SimConfig {
@@ -85,7 +85,7 @@ fn s_range_and_free_snapshot_consistency() {
     }
     let s = trainer
         .backend_mut()
-        .read_states(teen::backend::StateSnapshot::Free)
+        .read_states(teen3::backend::StateSnapshot::Free)
         .unwrap();
     for &v in &s {
         assert!((-1.0..=1.0).contains(&v), "free state {v} out of range");
@@ -96,7 +96,7 @@ fn s_range_and_free_snapshot_consistency() {
 fn refractory_current_vs_previous_mode_diverge() {
     // Current mode (default) vs Previous mode must reach different states —
     // proves the flag is live.
-    let mk = |mode: teen::backend::RefractoryMode| {
+    let mk = |mode: teen3::backend::RefractoryMode| {
         let cfg = SimConfig {
             refractory_mode: mode,
             ..small_cfg()
@@ -109,10 +109,10 @@ fn refractory_current_vs_previous_mode_diverge() {
         for _ in 0..10 {
             t.step().unwrap();
         }
-        t.backend_mut().read_states(teen::backend::StateSnapshot::Live).unwrap()
+        t.backend_mut().read_states(teen3::backend::StateSnapshot::Live).unwrap()
     };
-    let a = mk(teen::backend::RefractoryMode::Current);
-    let b = mk(teen::backend::RefractoryMode::Previous);
+    let a = mk(teen3::backend::RefractoryMode::Current);
+    let b = mk(teen3::backend::RefractoryMode::Previous);
     assert_ne!(a, b, "Current vs Previous refractory must diverge");
 }
 
@@ -127,7 +127,7 @@ fn tbptt_reset_actually_flushes_state() {
         let reset = vec![step >= 10; cfg.batch];
         be.infer_step(&[65u8; 2], &reset).unwrap();
     }
-    let s = be.read_states(teen::backend::StateSnapshot::Live).unwrap();
+    let s = be.read_states(teen3::backend::StateSnapshot::Live).unwrap();
     // After a reset at step 10, the post-step state may be warm again (clamp +
     // relax); the important thing is determinism of the reset path, checked by
     // the reproducibility test. Here we assert the reset step produced finite
@@ -143,9 +143,9 @@ fn seeded_rng_splitmix_parity_contract() {
     // mitosis split must be a pure function of (parent, j). We check the hash
     // contract: splitmix64 ≠ identity for a sample of inputs.
     for x in [1u64, 2, 0xDEAD_BEEF, u64::MAX] {
-        let h = teen::backend::cpu::splitmix64(x);
+        let h = teen3::backend::cpu::splitmix64(x);
         assert_ne!(h, x);
-        assert_eq!(teen::backend::cpu::splitmix64(x), h, "hash is a pure function");
+        assert_eq!(teen3::backend::cpu::splitmix64(x), h, "hash is a pure function");
     }
 }
 

@@ -1,5 +1,5 @@
 // ============================================================================
-// teen.wgsl — TEEN-UTF8 GPU compute kernels (Phase B, wgpu 24 / WGSL).
+// teen3.wgsl — TEEN-UTF8 GPU compute kernels (Phase B, wgpu 24 / WGSL).
 //
 // One module, 19 entry points (one per §5 cycle op / §6 topology op). Loaded via
 // `include_str!` from backend/gpu.rs; parse+validate is also run through naga at
@@ -86,7 +86,7 @@ fn sgn31(x: f32) -> f32 {
 /// sub-ulp tanh noise shrinks per iteration unless it flips a branch
 /// decision; with this formulation branch flips need S_free within ~2 ulp of
 /// exactly zero (measured ≈ 1e-4 probability per 320-node run — IMPL_NOTES).
-fn teen_tanh(x: f32) -> f32 {
+fn teen3_tanh(x: f32) -> f32 {
     let ax = abs(x);
     if (ax == 0.0) { return x; }
     if (ax >= 9.011) {
@@ -274,14 +274,14 @@ fn k_free_act(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             let r = fa_r[bb * 256u + idx];
             // node_meta: [0..N) m_node, [N..2N) bias — anchors use BIAS here.
-            nv = teen_tanh(fa_meta[n + idx] + 0.3 * fa_dot[brow + idx] + fa_it[brow + idx] - r - lam * cur);
+            nv = teen3_tanh(fa_meta[n + idx] + 0.3 * fa_dot[brow + idx] + fa_it[brow + idx] - r - lam * cur);
         }
         fa_s[brow + idx] = nv;
         fa_sfree[brow + idx] = nv;
     } else {
         let cur = fa_s[brow + idx];
         // node_meta: [0..N) m_node, [N..2N) bias, [2N..3N) base_decay.
-        let nv = teen_tanh(fa_meta[n + idx] + fa_dot[brow + idx] + fa_it[brow + idx] - lam * cur)
+        let nv = teen3_tanh(fa_meta[n + idx] + fa_dot[brow + idx] + fa_it[brow + idx] - lam * cur)
             * fa_meta[idx];
         fa_s[brow + idx] = nv;
         fa_sfree[brow + idx] = nv;
@@ -307,7 +307,7 @@ fn k_clamp_relax_act(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx >= n) || (bb >= sim.b) { return; }
     if (idx < 256u) { return; }
     let brow = bb * n;
-    let nv = teen_tanh(cr_meta[n + idx] + cr_dot[brow + idx] + cr_it[brow + idx] - sim.f0 * cr_s[brow + idx])
+    let nv = teen3_tanh(cr_meta[n + idx] + cr_dot[brow + idx] + cr_it[brow + idx] - sim.f0 * cr_s[brow + idx])
         * cr_meta[idx];
     cr_s[brow + idx] = nv;
 }

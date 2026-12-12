@@ -27,16 +27,16 @@
 //!
 //! (CON = contract; tolerances follow ARCHITECTURE.md §10.)
 
-use teen::backend::cpu::CpuBackend;
-use teen::backend::gpu::GpuBackend;
-use teen::backend::{Backend, MatrixSnapshot, StateSnapshot};
-use teen::config::SimConfig;
-use teen::data::ByteSampler;
-use teen::engine::Trainer;
-use teen::topology::init_graph;
+use teen3::backend::cpu::CpuBackend;
+use teen3::backend::gpu::GpuBackend;
+use teen3::backend::{Backend, MatrixSnapshot, StateSnapshot};
+use teen3::config::SimConfig;
+use teen3::data::ByteSampler;
+use teen3::engine::Trainer;
+use teen3::topology::init_graph;
 
 #[path = "common/mod.rs"]
-mod teen_common;
+mod teen3_common;
 
 /// Contract tolerance (abs/rel ≤ 2e-3, §10).
 const ABS_TOL: f32 = 2e-3;
@@ -259,7 +259,7 @@ fn gpu_invariants_hold_after_steps_and_evolve() {
         }
     }
     let topo_now = trainer.topology().clone();
-    teen_common::check_invariants(trainer.backend_mut(), &topo_now)
+    teen3_common::check_invariants(trainer.backend_mut(), &topo_now)
         .expect("§3 invariants must hold on GPU tensors");
 }
 
@@ -280,7 +280,7 @@ fn gpu_generate_is_utf8_valid() {
         c.batch = 1;
         c
     };
-    let mut gen = teen::engine::Generator::new(cfg, be, b"Hallo").unwrap();
+    let mut gen = teen3::engine::Generator::new(cfg, be, b"Hallo").unwrap();
     let out = gen.generate(32).unwrap();
     assert_eq!(out.len(), 32);
     // Valid UTF-8 up to the possibly-incomplete tail:
@@ -289,7 +289,7 @@ fn gpu_generate_is_utf8_valid() {
     std::str::from_utf8(check).expect("GPU generation must produce valid UTF-8 (tail-trimmed)");
 }
 
-/// CLI-parity equivalence: replicates `teen parity --steps 2` exactly (the
+/// CLI-parity equivalence: replicates `teen3 parity --steps 2` exactly (the
 /// CLI's deterministic config incl. θ_split = −1 so the forced evolve always
 /// splits) and applies the same per-element verdict.
 #[test]
@@ -302,13 +302,13 @@ fn parity_cli_config_two_steps_plus_forced_evolve() {
         k_free: 5,
         k_clamp: 3,
         topology_period: usize::MAX,
-        evolve: teen::config::EvolveParams {
+        evolve: teen3::config::EvolveParams {
             theta_split: -1.0,
             ..Default::default()
         },
         ..SimConfig::default()
     };
-    let corpus = teen::data::generate_synthetic_corpus(&cfg);
+    let corpus = teen3::data::generate_synthetic_corpus(&cfg);
     let mut snapshots = Vec::new();
     for name in ["cpu", "gpu"] {
         let (topo, _) = init_graph(cfg.seed, &cfg).unwrap();

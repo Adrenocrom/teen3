@@ -1,7 +1,7 @@
 //! §10 invariant helper: checks 1–6 of ARCHITECTURE.md §3 on a CPU backend.
 
-use teen::backend::{Backend, MatrixSnapshot, StateSnapshot};
-use teen::topology::Topology;
+use teen3::backend::{Backend, MatrixSnapshot, StateSnapshot};
+use teen3::topology::Topology;
 
 /// The full invariant battery (§3). `n` = n_max, `h` = first hidden id (256).
 pub fn check_invariants(b: &mut dyn Backend, topo: &Topology) -> anyhow::Result<()> {

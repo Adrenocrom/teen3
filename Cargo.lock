@@ -909,7 +909,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "teen"
+name = "teen3"
 version = "0.1.0"
 dependencies = [
  "anyhow",

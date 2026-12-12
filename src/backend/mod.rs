@@ -126,7 +126,7 @@ pub fn instantiate(
         "auto" => match gpu::GpuBackend::build(cfg, topo, seed) {
             Ok(g) => Ok(Box::new(g)),
             Err(e) => {
-                eprintln!("teen: GPU backend unavailable ({e:#}); falling back to CPU backend");
+                eprintln!("teen3: GPU backend unavailable ({e:#}); falling back to CPU backend");
                 Ok(Box::new(cpu::CpuBackend::build(cfg, topo, seed)?))
             }
         },
@@ -197,7 +197,7 @@ impl Backend for Box<dyn Backend> {
 #[cfg(test)]
 mod contract_tests {
     /// The splitmix32 chain in `topo_ops` must be the *bit-exact* mirror of
-    /// the WGSL `fn splitmix32` (src/backend/shaders/teen.wgsl) — the Phase B
+    /// the WGSL `fn splitmix32` (src/backend/shaders/teen3.wgsl) — the Phase B
     /// synaptogenesis contract. WGSL has no u64, hence 32-bit.
     ///
     /// The second (inline, expansion-style) implementation in `expect_eq`

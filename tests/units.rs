@@ -3,9 +3,9 @@
 
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-use teen::config::SimConfig;
-use teen::readout::{normalize, sample_from, softmax_weights, Utf8Masker};
-use teen::topology::init_graph;
+use teen3::config::SimConfig;
+use teen3::readout::{normalize, sample_from, softmax_weights, Utf8Masker};
+use teen3::topology::init_graph;
 
 // ---------------------------------------------------------------------------
 // Utf8Masker — boundary battery (E0 / ED / F0 / F4 + always-masked leads)
@@ -269,7 +269,7 @@ fn init_graph_decay_log_spaced_and_anchors_alive() {
 #[test]
 fn sampler_cursor_wrap_is_correct() {
     let corpus = (0..32u8).collect::<Vec<u8>>();
-    let mut s = teen::data::ByteSampler::with_offsets(corpus, &[0, 10, 31]);
+    let mut s = teen3::data::ByteSampler::with_offsets(corpus, &[0, 10, 31]);
     let first = s.inputs();
     assert_eq!(first[0], 0);
     assert_eq!(first[1], 10);
@@ -287,8 +287,8 @@ fn sampler_cursor_wrap_is_correct() {
 #[test]
 fn sampler_new_is_deterministic_and_spread() {
     let corpus = (0..64u8).collect::<Vec<u8>>();
-    let a = teen::data::ByteSampler::new(corpus.clone(), 4, 9);
-    let b = teen::data::ByteSampler::new(corpus.clone(), 4, 9);
+    let a = teen3::data::ByteSampler::new(corpus.clone(), 4, 9);
+    let b = teen3::data::ByteSampler::new(corpus.clone(), 4, 9);
     assert_eq!(a.inputs(), b.inputs(), "same seed ⇒ same offsets");
     // Spread: offsets are monotonically non-decreasing across streams.
     let offs = a.inputs();

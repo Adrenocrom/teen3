@@ -1,20 +1,20 @@
-//! CLI (ARCHITECTURE.md §8): `teen train` / `teen generate` / `teen bench` /
-//! `teen parity`. Thin wrapper over the library; all heavy lifting is in
+//! CLI (ARCHITECTURE.md §8): `teen3 train` / `teen3 generate` / `teen3 bench` /
+//! `teen3 parity`. Thin wrapper over the library; all heavy lifting is in
 //! `engine.rs` + the backend trait (`backend::cpu`, `backend::gpu`).
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use teen::backend::{instantiate, Backend, MatrixSnapshot, StateSnapshot};
-use teen::checkpoint::save_from_trainer;
-use teen::config::SimConfig;
-use teen::data::{load_or_generate, ByteSampler};
-use teen::engine::{Generator, Trainer};
-use teen::topology::init_graph;
+use teen3::backend::{instantiate, Backend, MatrixSnapshot, StateSnapshot};
+use teen3::checkpoint::save_from_trainer;
+use teen3::config::SimConfig;
+use teen3::data::{load_or_generate, ByteSampler};
+use teen3::engine::{Generator, Trainer};
+use teen3::topology::init_graph;
 
 #[derive(Parser)]
 #[command(
-    name = "teen",
+    name = "teen3",
     version,
     about = "TEEN-UTF8 — topological energy-equilibrium network (byte-level UTF-8 language model)"
 )]
@@ -188,7 +188,7 @@ fn main() -> Result<()> {
             );
             if (save.is_some() || save_every > 0) && backend != "cpu" {
                 eprintln!(
-                    "teen: warning: --save on backend '{backend}' writes a SNAPSHOT-ONLY \
+                    "teen3: warning: --save on backend '{backend}' writes a SNAPSHOT-ONLY \
                      checkpoint (§7 reads; no full-state extras) that cannot be resumed \
                      — pass --backend cpu for a resumable file"
                 );
@@ -200,15 +200,15 @@ fn main() -> Result<()> {
                 std::result::Result<Trainer<Box<dyn Backend>>, anyhow::Error>,
                 usize,
             ) = if let Some(path) = &load {
-                let cp = teen::checkpoint::load(path)
+                let cp = teen3::checkpoint::load(path)
                     .with_context(|| format!("loading checkpoint {}", path.display()))?;
-                let t = teen::checkpoint::resume_cpu_trainer(cfg, cp)
+                let t = teen3::checkpoint::resume_cpu_trainer(cfg, cp)
                     .with_context(|| format!("resuming from checkpoint {}", path.display()))?;
                 (Ok(t), continue_steps)
             } else {
                 let bytes = load_or_generate(corpus.as_deref(), &cfg)?;
                 println!(
-                    "teen: {} corpus bytes, backend={}, n_max={}, batch={}, seed={}",
+                    "teen3: {} corpus bytes, backend={}, n_max={}, batch={}, seed={}",
                     bytes.len(),
                     backend,
                     cfg.n_max,
@@ -223,7 +223,7 @@ fn main() -> Result<()> {
             let mut trainer = trainer?;
             if load.is_some() {
                 println!(
-                    "teen: resumed at step {} ({} loss entries), running {} more step(s)",
+                    "teen3: resumed at step {} ({} loss entries), running {} more step(s)",
                     trainer.stats.steps,
                     trainer.loss_trace.len(),
                     steps_remaining
@@ -402,7 +402,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Resolves the `teen generate` prompt from at most one source (ARCHITECTURE
+/// Resolves the `teen3 generate` prompt from at most one source (ARCHITECTURE
 /// §8): UTF-8 text (encoded to bytes as-is), a binary-safe file read, or hex
 /// (e.g. "48 65 75 74 65" = "Heute", whitespace/commas stripped, even-length).
 /// No source given ⇒ the default prompt b"Heute ". The prompt is allowed to
@@ -473,13 +473,13 @@ fn parity_run(
         k_free: 5,
         k_clamp: 3,
         topology_period: usize::MAX, // no auto-evolves; parity forces its own
-        evolve: teen::config::EvolveParams {
+        evolve: teen3::config::EvolveParams {
             theta_split: -1.0,
             ..Default::default()
         },
         ..SimConfig::default()
     };
-    let corpus = teen::data::generate_synthetic_corpus(&cfg);
+    let corpus = teen3::data::generate_synthetic_corpus(&cfg);
     let mut outcomes = Vec::new();
 
     for backend_name in ["cpu", "gpu"] {
@@ -583,7 +583,7 @@ mod tests {
             .expect("system clock before 1970")
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "teen_prompt_test_{}_{}_{}.tmp",
+            "teen3_prompt_test_{}_{}_{}.tmp",
             tag,
             std::process::id(),
             nanos
@@ -605,7 +605,7 @@ mod tests {
     /// An unreadable --prompt-file yields a clear, path-carrying error.
     #[test]
     fn file_prompt_unreadable_path_is_a_clear_error() {
-        let path = PathBuf::from("/nonexistent-dir-teen/prompt.bin");
+        let path = PathBuf::from("/nonexistent-dir-teen3/prompt.bin");
         let e = parse_prompt(None, Some(path.clone()), None)
             .err()
             .expect("missing file must error");

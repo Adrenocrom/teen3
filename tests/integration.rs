@@ -2,12 +2,12 @@
 //! loss traces for identical seeds), tiny-size train smoke (finite loss,
 //! bounded S), full Trainer + Generator cycle, evolution scheduling stats.
 
-use teen::backend::cpu::CpuBackend;
-use teen::backend::{Backend, StateSnapshot};
-use teen::config::{EvolveParams, SimConfig};
-use teen::data::{generate_synthetic_corpus, ByteSampler};
-use teen::engine::{Generator, Trainer};
-use teen::topology::init_graph;
+use teen3::backend::cpu::CpuBackend;
+use teen3::backend::{Backend, StateSnapshot};
+use teen3::config::{EvolveParams, SimConfig};
+use teen3::data::{generate_synthetic_corpus, ByteSampler};
+use teen3::engine::{Generator, Trainer};
+use teen3::topology::init_graph;
 
 fn cfg_tiny() -> SimConfig {
     SimConfig {
@@ -49,7 +49,7 @@ fn train_smoke_finite_loss_and_bounded_states() {
     assert!(s.iter().all(|&v| (-1.0..=1.0).contains(&v)), "S in [-1,1]");
     let w = trainer
         .backend_mut()
-        .read_matrix(teen::backend::MatrixSnapshot::W)
+        .read_matrix(teen3::backend::MatrixSnapshot::W)
         .unwrap();
     let n = cfg.n_max;
     for i in 0..n {
@@ -61,7 +61,7 @@ fn train_smoke_finite_loss_and_bounded_states() {
     // Mask cleanliness: no weight under a cleared edge.
     let m = trainer
         .backend_mut()
-        .read_matrix(teen::backend::MatrixSnapshot::MEdge)
+        .read_matrix(teen3::backend::MatrixSnapshot::MEdge)
         .unwrap();
     for i in 0..n {
         for j in 0..n {
@@ -235,7 +235,7 @@ fn synthetic_corpus_fallback_works_without_files() {
 
 #[test]
 fn bench_sized_run_completes() {
-    // medium size sanity: n_max=2048, B=16 for a few steps (like teen bench).
+    // medium size sanity: n_max=2048, B=16 for a few steps (like teen3 bench).
     let cfg = SimConfig {
         n_max: 512, // keep test cost sane; full 2048 is exercised by the CLI
         batch: 4,
@@ -254,7 +254,7 @@ fn bench_sized_run_completes() {
     assert!(trainer.loss_trace.iter().all(|l| l.is_finite()));
 }
 
-/// CLI-shaped integration smoke (`teen train` path, ARCHITECTURE.md §8/§11):
+/// CLI-shaped integration smoke (`teen3 train` path, ARCHITECTURE.md §8/§11):
 /// default-ish small config, synthetic corpus, backend selected through the
 /// REAL dispatch (`instantiate` — the same `Box<dyn Backend>` shape the CLI
 /// holds), the identical step/evolve/log loop as `Cmd::Train`. Asserts a
@@ -277,7 +277,7 @@ fn cli_shaped_train_smoke_through_instantiate_dispatch() {
     assert!(bytes.len() >= cfg.synthetic_corpus_bytes);
 
     let (topo, _) = init_graph(cfg.seed, &cfg).unwrap();
-    let be = teen::backend::instantiate(&cfg, &topo, cfg.seed, "cpu").expect("CLI dispatch");
+    let be = teen3::backend::instantiate(&cfg, &topo, cfg.seed, "cpu").expect("CLI dispatch");
     let sampler = ByteSampler::new(bytes, cfg.batch, cfg.seed);
     let mut trainer = Trainer::new(cfg.clone(), be, topo, sampler).unwrap();
     const STEPS: usize = 200;
@@ -302,7 +302,7 @@ fn cli_shaped_train_smoke_through_instantiate_dispatch() {
     );
     let w = trainer
         .backend_mut()
-        .read_matrix(teen::backend::MatrixSnapshot::W)
+        .read_matrix(teen3::backend::MatrixSnapshot::W)
         .unwrap();
     let n = cfg.n_max;
     for i in 0..n {
@@ -320,7 +320,7 @@ fn cli_shaped_train_smoke_through_instantiate_dispatch() {
     );
 }
 
-/// `teen parity` CPU-only stub path (§10 "adapter-missing ⇒ graceful"): both
+/// `teen3 parity` CPU-only stub path (§10 "adapter-missing ⇒ graceful"): both
 /// backends are the CPU reference, so the comparison is exact and the
 /// per-element verdict of `parity_run` must pass with max diffs of 0.
 /// (The GPU arm of the CLI parity command still requires an adapter and
@@ -354,8 +354,8 @@ fn parity_run_cpu_vs_cpu_stub_is_exact() {
         }
         t.evolve().unwrap();
         snapshots.push((
-            t.backend_mut().read_matrix(teen::backend::MatrixSnapshot::W).unwrap(),
-            t.backend_mut().read_matrix(teen::backend::MatrixSnapshot::T).unwrap(),
+            t.backend_mut().read_matrix(teen3::backend::MatrixSnapshot::W).unwrap(),
+            t.backend_mut().read_matrix(teen3::backend::MatrixSnapshot::T).unwrap(),
             t.backend_mut().read_states(StateSnapshot::Free).unwrap(),
         ));
     }

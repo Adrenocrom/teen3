@@ -19,8 +19,8 @@
 //!   splitmix64 row hash as the CPU (shared `backend::topo_ops`) and
 //!   *uploaded* — WGSL has no u64, a deliberate documented deviation for
 //!   structural ops. The synaptogenesis hash gate is splitmix32 (u32,
-//!   shared contract). The WGSL `tanh` is a parity-grade [`teen_tanh`]
-//!   (see teen.wgsl; the compiler's exp-based tanh carries ~1e-7 noise for
+//!   shared contract). The WGSL `tanh` is a parity-grade [`teen3_tanh`]
+//!   (see teen3.wgsl; the compiler's exp-based tanh carries ~1e-7 noise for
 //!   tiny arguments, which the §5 nudge branch can amplify).
 //! * **Readbacks.** Only `k_readout_gather` (B×256 per step) plus evolve-
 //!   boundary pulls (D, three u32 counters, and the N×N matrices during
@@ -43,7 +43,7 @@ use wgpu::{util::DeviceExt, BufferUsages, MapMode};
 // WGSL module (loaded via include_str!, validated with naga at build)
 // ---------------------------------------------------------------------------
 
-const WGSL_SRC: &str = include_str!("shaders/teen.wgsl");
+const WGSL_SRC: &str = include_str!("shaders/teen3.wgsl");
 
 /// Parses + validates the WGSL module with naga (the same front-end wgpu
 /// uses). Called from `build()` (first use) and from an adapter-less unit
@@ -294,7 +294,7 @@ impl GpuBackend {
         .ok_or_else(|| anyhow!("no WebGPU adapter found — use --backend cpu"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("teen-gpu-backend"),
+                label: Some("teen3-gpu-backend"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -445,7 +445,7 @@ impl GpuBackend {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("teen-w_eff"),
+                label: Some("teen3-w_eff"),
             });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -506,7 +506,7 @@ impl GpuBackend {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: if learn { Some("teen-train-step") } else { Some("teen-infer-step") },
+                label: if learn { Some("teen3-train-step") } else { Some("teen-infer-step") },
             });
         {
             let pipelines = &self.pipelines;
@@ -602,7 +602,7 @@ impl Backend for GpuBackend {
 
         // ---- module + one pipeline per entry point ----
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("teen.wgsl"),
+            label: Some("teen3.wgsl"),
             source: wgpu::ShaderSource::Wgsl(WGSL_SRC.into()),
         });
 
@@ -631,11 +631,11 @@ impl Backend for GpuBackend {
         }];
         layout_entries.extend((1..=8u32).map(storage_entry));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("teen-layout"),
+            label: Some("teen3-layout"),
             entries: &layout_entries,
         });
         let playout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("teen-pipeline-layout"),
+            label: Some("teen3-pipeline-layout"),
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
@@ -1008,7 +1008,7 @@ impl Backend for GpuBackend {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("teen-evolve"),
+                label: Some("teen3-evolve"),
             });
         {
             let pipelines = &self.pipelines;

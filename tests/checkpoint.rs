@@ -11,15 +11,15 @@
 //! exercised through a §7 stub backend instead — structural, deterministic,
 //! adapter-free.
 
-use teen::backend::cpu::CpuBackend;
-use teen::backend::{Backend, MatrixSnapshot, StateSnapshot};
-use teen::checkpoint::{
+use teen3::backend::cpu::CpuBackend;
+use teen3::backend::{Backend, MatrixSnapshot, StateSnapshot};
+use teen3::checkpoint::{
     self, save_from_trainer, CheckpointIo, ConfigTag, FullBackendState, TensSource,
 };
-use teen::config::{EvolveParams, SimConfig};
-use teen::data::{generate_synthetic_corpus, ByteSampler};
-use teen::engine::{Generator, Trainer};
-use teen::topology::{init_graph, Topology};
+use teen3::config::{EvolveParams, SimConfig};
+use teen3::data::{generate_synthetic_corpus, ByteSampler};
+use teen3::engine::{Generator, Trainer};
+use teen3::topology::{init_graph, Topology};
 
 fn tiny_cfg() -> SimConfig {
     SimConfig {
@@ -60,7 +60,7 @@ fn run_steps<B: Backend>(t: &mut Trainer<B>, n: usize) {
 }
 
 fn scratch_dir(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("teen-cpt-{tag}"));
+    let dir = std::env::temp_dir().join(format!("teen3-cpt-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     (dir.clone(), dir.join("run.cpt"))
@@ -200,7 +200,7 @@ fn restored_state_fully_determines_step_and_generation() {
 }
 
 fn empty_topo() -> Topology {
-    teen::checkpoint::empty_topology(320)
+    teen3::checkpoint::empty_topology(320)
 }
 
 /// CLI-shaped checkpointing: `instantiate("cpu")` returns `Box<dyn Backend>`;
@@ -212,7 +212,7 @@ fn boxed_backend_checkpoint_roundtrip_via_cli_shape() {
     let (dir, path) = scratch_dir("boxed");
     let cfg = tiny_cfg();
     let (topo, _) = init_graph(cfg.seed, &cfg).unwrap();
-    let be: Box<dyn Backend> = teen::backend::instantiate(&cfg, &topo, cfg.seed, "cpu").unwrap();
+    let be: Box<dyn Backend> = teen3::backend::instantiate(&cfg, &topo, cfg.seed, "cpu").unwrap();
     let sampler = ByteSampler::new(corpus(), cfg.batch, cfg.seed);
     let mut t = Trainer::new(cfg, be, topo, sampler).unwrap();
     run_steps(&mut t, 7);
@@ -273,7 +273,7 @@ impl Backend for SnapshotStub {
     fn synaptogenesis_and_prune(
         &mut self,
         _p: &EvolveParams,
-    ) -> anyhow::Result<teen::backend::EvolveReport> {
+    ) -> anyhow::Result<teen3::backend::EvolveReport> {
         anyhow::bail!("stub backend never evolves")
     }
     fn sync_topo(&mut self, _topo: &Topology) -> anyhow::Result<()> {
@@ -453,7 +453,7 @@ fn cpu_backend_roundtrips_every_full_state_field() {
     be.synaptogenesis_and_prune(&EvolveParams::default()).unwrap(); // syn_salt → 2
     be.restore_full_state(&snap).unwrap();
 
-    let mut twin = CpuBackend::build(&cfg, &teen::checkpoint::empty_topology(cfg.n_max), cfg.seed)
+    let mut twin = CpuBackend::build(&cfg, &teen3::checkpoint::empty_topology(cfg.n_max), cfg.seed)
         .unwrap();
     twin.restore_full_state(&snap).unwrap();
     let a1 = be.train_step(&inputs, &inputs, &inputs, &eta, &norm, &[false, false]).unwrap();

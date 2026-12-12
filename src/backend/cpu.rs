@@ -114,7 +114,7 @@ pub fn splitmix64(x: u64) -> u64 {
 // ---------------------------------------------------------------------------
 // Super-topological node operations (synaptogenesis / structure death).
 // SPLITMIX32 GATE (Phase B): the hash gate below is the *CPU mirror* of the
-// WGSL `splitmix32` in teen.wgsl — WGSL has no u64, so the synaptogenesis
+// WGSL `splitmix32` in teen3.wgsl — WGSL has no u64, so the synaptogenesis
 // coin flip uses a 32-bit splitmix32 chain with a u31 threshold in f32
 // (`backend::topo_ops::syn_gate_*`). CPU Phase A used a splitmix64 chain with
 // an f64 u53 threshold; this switchover is the only permitted CPU-side

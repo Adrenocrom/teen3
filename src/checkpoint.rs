@@ -1,4 +1,4 @@
-//! Phase-C checkpointing: save/resume a full `teen` run **without any new
+//! Phase-C checkpointing: save/resume a full `teen3` run **without any new
 //! dependency** (ARCHITECTURE.md §11; format + hook contract recorded in the
 //! §13 Phase-C addendum).
 //!

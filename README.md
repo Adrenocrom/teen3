@@ -1,4 +1,4 @@
-# TEEN-UTF8 (Rust + WebGPU) — Phase A (CPU reference) + Phase B (wgpu GPU)
+# TEEN3-UTF8 (Rust + WebGPU) — Phase A (CPU reference) + Phase B (wgpu GPU)
 
 Byte-level language model: a raumloser, selbstorganisierender Graph of 256 byte
 anchors + hidden nodes, trained by local energy-equilibrium (Equilibrium
@@ -32,7 +32,7 @@ synaptogenesis welds highly-correlated unconnected nodes with a small
 directed trace, weak edges age out and isolated nodes die), all
 deterministically hashed (splitmix64/splitmix32). For **WebGPU acceleration**
 the same math is dispatched as WGSL compute kernels (single module,
-`src/backend/shaders/teen.wgsl`, 19 entry points incl. one 16×16-tiled GEMM
+`src/backend/shaders/teen3.wgsl`, 19 entry points incl. one 16×16-tiled GEMM
 kernel with 4 mode bindings and separate elementwise activation kernels):
 all N×N/B×N tensors live in device storage buffers, one B×256 readback per
 step, structural mitosis results are decided CPU-side (splitmix64 needs u64,
@@ -43,29 +43,29 @@ ARCHITECTURE.md §12.
 
 ```bash
 # train on your own file (any byte stream; UTF-8 recommended)
-teen train --corpus fabel.txt --steps 512 --batch 16
+teen3 train --corpus fabel.txt --steps 512 --batch 16
 
 # train on the built-in deterministic synthetic corpus
-teen train --steps 256 --seed 42
+teen3 train --steps 256 --seed 42
 
 # same, on the GPU backend (wgpu; falls back to CPU if no adapter with auto)
-teen train --backend gpu
-teen train --backend auto        # GPU when available, CPU otherwise
+teen3 train --backend gpu
+teen3 train --backend auto        # GPU when available, CPU otherwise
 
 # generate from a prompt — UTF-8 text (`--prompt`), raw-byte file
 # (`--prompt-file`, binary-safe) or hex (`--prompt-hex`); one mode at a time
-teen generate --bytes 200 --prompt "Heute " --seed 42
-teen generate --bytes 200 --prompt-hex "48 65 75 74 65" --seed 42
+teen3 generate --bytes 200 --prompt "Heute " --seed 42
+teen3 generate --bytes 200 --prompt-hex "48 65 75 74 65" --seed 42
 
 # quick benchmark (synthetic corpus); both = CPU + GPU comparison
-teen bench --steps 128 --batch 16 --n-max 2048 --backend both
+teen3 bench --steps 128 --batch 16 --n-max 2048 --backend both
 
 # CPU↔GPU parity sweep (small horizon; exits nonzero on mismatch)
-teen parity --steps 2
+teen3 parity --steps 2
 
 # checkpoint a long CPU run and resume later (bit-identical continuation)
-teen train --corpus fabel.txt --steps 4096 --backend cpu --save run.cpt --save-every 512
-teen train --load run.cpt --continue-steps 1024   # same flags as the saved run
+teen3 train --corpus fabel.txt --steps 4096 --backend cpu --save run.cpt --save-every 512
+teen3 train --load run.cpt --continue-steps 1024   # same flags as the saved run
 ```
 
 ### CLI reference
@@ -133,7 +133,7 @@ ARCHITECTURE.md §11/§12.)
 | `both` (bench only) | runs the benchmark on cpu and gpu in sequence |
 
 The GPU backend pre-allocates ALL device buffers at build, dispatches the
-§5 cycle as WGSL compute kernels (`src/backend/shaders/teen.wgsl`, 19 entry
+§5 cycle as WGSL compute kernels (`src/backend/shaders/teen3.wgsl`, 19 entry
 points, one 16×16-tiled GEMM kernel, separate elementwise activation
 kernels), and reproduces CPU semantics within the §10 tolerances (abs/rel
 ≤ 2e-3; measured: 1-step parity 3.7e-9, see IMPL_NOTES.md "Parity" for the
@@ -174,7 +174,7 @@ src/
   backend/cpu.rs         reference 12-step train_cycle / 6-step infer_cycle (§5)
   backend/gpu.rs         Phase B wgpu backend (§5/§6 on the device)
   backend/topo_ops.rs    shared splitmix32 gate + mitosis/isolation helpers
-  backend/shaders/       teen.wgsl (19 entry points; include_str!-loaded)
+  backend/shaders/       teen3.wgsl (19 entry points; include_str!-loaded)
 tests/                   §10 suites: masker, invariants, evolution micro,
                          integration + CLI-shaped smoke, checkpoint round-trips,
                          gpu parity (skips on adapter-less hosts)
@@ -232,7 +232,7 @@ backend a kernel-contract probe (BuildG/HebbDw self-consistency, adapter-gated).
   steps), not over long runs: the §5 nudge knife-edge (`S_free > 0`) can
   amplify sub-ulp tanh/GEMM noise chaotically (~3×/step), so longer horizons
   are asserted only against a documented drift bound (12 steps ≤ 5e-2), never
-  as parity. `teen parity` defaults to `--steps 2` and exits nonzero on
+  as parity. `teen3 parity` defaults to `--steps 2` and exits nonzero on
   mismatch.
 * **Synaptogenesis gate is splitmix32.** WGSL has no 64-bit integers, so the
   synaptogenesis coin flip uses a 32-bit hash chain

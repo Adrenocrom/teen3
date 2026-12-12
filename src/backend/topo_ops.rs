@@ -34,7 +34,7 @@
 //! structural code paths stay single-sourced (bit-identical decisions).
 
 /// splitmix32 — the 32-bit mirror used by the synaptogenesis hash gate on
-/// BOTH backends (WGSL `fn splitmix32`, src/backend/shaders/teen.wgsl).
+/// BOTH backends (WGSL `fn splitmix32`, src/backend/shaders/teen3.wgsl).
 #[inline]
 pub fn splitmix32(x: u32) -> u32 {
     let mut z = x.wrapping_add(0x9E37_79B9);
