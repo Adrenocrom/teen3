@@ -14,8 +14,12 @@ Source specs (in repo root, German): `spec_v_1_0.md`, `spec_v_2_0.md`, `spec_v_2
 ## 1. Crate & deps
 
 Single crate `teen3` with `lib.rs` + thin `main.rs` (clap CLI). Edition 2021.
-Dependencies kept minimal: `clap`(derive), `rand`, `rand_chacha`, `anyhow`, and (Phase B)
-`wgpu` + `pollster`. **No** ndarray/burn/tch/criterion. WGSL shaders live in
+Dependencies kept minimal: `clap`(derive), `rand`, `rand_chacha`, `anyhow`,
+`bytemuck` (pod-cast bulk LE encoding of the checkpoint f32/u32 arrays —
+present in the tree since Phase B), and (Phase B) `wgpu` + `pollster` +
+`naga` (the WGSL front-end/validator the build-side shader check and the
+adapter-less `wgsl_module_validates` test use; inside wgpu 24's validation
+path). **No** ndarray/burn/tch/criterion/serde. WGSL shaders live in
 `src/backend/shaders/*.wgsl`, loaded via `include_str!`.
 
 ## 2. Layout
@@ -340,8 +344,132 @@ hidden↔hidden init density 0.02 added for connectivity.
   (`backend::instantiate`, `Box<dyn Backend>`, 200 steps, finite positive
   bpp, diag(W)==0, evolve-schedule checks) and a CPU-only `parity`
   stub-shape test asserting exact (0-diff) comparison behaviour; the `teen3
-  parity` GPU arm is unchanged. Tests 73 → 82, all green (GPU-dependent
-  tests still skip gracefully without an adapter). CPU determinism and GPU
-  parity are untouched: all Phase A + B suites pass with the same outcomes
-  (the only behavioural code on the hot path is the new `corpus()` accessor
-  and the defaulted checkpoint hook).
+  parity` GPU arm is unchanged. Tests 73 → 82 (that round); the 2026-12-14
+  review round (F6/F7/F9/F11/F13/M1–M6, default-size + validate-battery +
+  F4/F5/F11 regressions, misleading-test repairs) brought the total to 101,
+  and the GPU round (F1 pin + F3/F10 scaling-limit unit test + the TBPTT
+  schedule regression) to 104.
+  All green (GPU-dependent tests still skip gracefully without an adapter).
+  CPU determinism and GPU parity are untouched: all Phase A + B suites pass
+  with the same outcomes; this round additionally asserts the checkpoint
+  atomic+streaming rework is byte-identical (the bit-identical-resume test
+  is unchanged and passing) and adds the M2 restore sanitizer (a no-op for
+  well-formed files, verified bit-exactly).
+
+---
+
+## 14. Review-round addendum (2026-12-14 — CPU/checkpoint/CLI hardening)
+
+Binding-record of the review's CPU-side fixes (GPU/engine fixes are recorded
+by their owners; IMPL_NOTES.md carries the factual summaries):
+
+* **F6 (CPU evolve transient).** `CpuBackend::synaptogenesis_and_prune`
+  reuses a lazily-allocated N² correlation scratch (`c_scratch`, dead between
+  evolve calls, zero-filled per call — the accumulate requires the exact-zero
+  start for bit-exactness). The separate `×(1/B)` scaling pass is FOLDED into
+  the threshold comparison (`|C_raw| > θ_corr·B`; algebraically identical —
+  bridges use `0.01·sign(C)`, magnitude-fixed, so no other consumer read the
+  scaled values). Relaxation math untouched.
+  **rebuild_w_eff decision: 2 → 1 gated pass per evolve** — the intermediate
+  rebuild (after the synaptogenesis mask-writes) served only to keep the
+  invariant-4 bookkeeping fresh midway; the final rebuild re-establishes it
+  and relaxation reads raw W (not w_eff), so the intermediate pass was
+  provably redundant.
+* **F13 (CPU w_eff).** Documented-only + debug-gated hybrid: the field STAYS
+  (built eagerly at `build` — byte-identical GPU-parity artifacts; rebuilt
+  eagerly in `restore_full_state` — checkpoint compat + the M2 sanitizer
+  contract), the per-evolve maintenance is `#[cfg(debug_assertions)]`
+  ("maintained for debug validation & checkpoint compat; never read on the
+  relaxation path (GPU consumes W_eff; CPU relaxes raw W)"). Checkpoint
+  bytes and relaxation values are unchanged by either choice; the private
+  invariant-4 test pins the field in debug/test builds.
+* **F7 (checkpoints).** Atomic save = sibling temp (`{path}.tmp{pid}-{nanos}`,
+  same directory/mount) + `sync_all` + `fs::rename`; streaming encode via
+  `bytemuck::cast_slice` on little-endian hosts (per-element byte-reversed
+  path kept behind `#[cfg(target_endian = "big")]`); streaming load through a
+  seeked `BufReader`. M1: trailing bytes after the last section rejected;
+  meta/tens lengths cross-checked against the tag BEFORE bulk parses.
+  M2: `W ⊙= M_edge, T ⊙= M_edge` restore sanitizer (CPU backend).
+  M3: checked count·elem arithmetic; loss-trace↔steps cross-check on
+  resumable files (snapshot exports keep their inspection-artifact traces).
+* **CLI.** F9 (`--prompt-hex` non-hex Unicode → clean error; pure
+  `parse_prompt_hex` helper, byte-pair arithmetic decode), M4 (`--load`
+  × non-CPU `--backend` → hard error), M5 (`generate` trims
+  `incomplete_tail_len()` before `from_utf8_lossy`), M6 (bench `--large`
+  validates + checked n_max·2 + no-adapter grace).
+* **M15 (topo_ops).** `mitosis_apply` documents the stale-age-under-cleared-
+  mask behaviour as masked-out dead weight zeroed by the next prune sweep;
+  duplicate-parent invariant pinned with a `debug_assert`.
+* **Test additions.** Default-size (2048/B=16) full-cycle invariants (live,
+  ~17 s measured — not ignored); M2 corrupt-file repair; F9 regression at the
+  parser level; F11 negative battery (5 messages); F4 regression
+  (memory participation: always-reset vs carried-state inference diverge);
+  F5 regression through `Trainer::evolve` (no resurrection, no re-kill);
+  EvolveReport counts vs structural ground truth; the three misleading tests
+  repaired to assert their named intent.
+
+---
+
+## 15. Review-round addendum (GPU — 2026-12-14, second wave)
+
+The GPU round landed after a first implementation attempt was aborted
+mid-flight; the shipped design supersedes the aborted attempt as follows:
+
+* **F1 (stale `W_eff` — the GPU net stopped learning after step 1).**
+  `k_hebb_apply_w` maintains `W_eff` INCREMENTALLY (bind-group slot 4 = the
+  real `w_eff` buffer): every masked-in write of `W` writes the same value to
+  both orientations of `W_eff`, diag forced 0; `k_prune` zeroes `W_eff` at
+  its kill sites (slot 6). The evolve-path `k_w_eff` rebuild remains the
+  authority (see F2). Pin: `w_eff_tracks_w_after_hebbian_updates_without_a_rebuild_f1`
+  — `W_eff == W ⊙ M_edge` bit-exactly after 2 train steps with NO rebuild in
+  between (this is the test class that would have caught the defect; the
+  old tolerances masked it at 1-step/3-step horizons).
+* **F2 (evolve-path `k_w_eff` no-op).** The `WEff` uniform slot is now
+  STAGED in `synaptogenesis_and_prune` alongside the other six — the rebuild
+  dispatch no longer reads `n = 0` from the zero-bombed staging area, so
+  mitosis-free evolves restore `W_eff == W ⊙ M_edge` after prune/kill exactly
+  like the CPU (`cpu.rs` rebuilds unconditionally).
+* **F3/F10/F14 (scaling).** `acquire(n)` demands limits from the adapter
+  (`max_buffer_size`, `max_storage_buffer_binding_size` raised to their
+  adapter maxima — wgpu defaults capped N at 5793 for bindings / 8193 for
+  buffers, making the documented 8192 target unreachable), fails LOUDLY with
+  the byte math and the largest feasible n when the adapter cannot cover
+  `4·n²` per tensor (so `--backend auto` prints a real diagnostic instead of
+  silently falling back to a multi-minute CPU run), and refuses
+  `n > 65536` up front (`N_MAX_INDEX_CEILING` — the flat u32 `i*n+j` space
+  saturates at exactly 2³²−1; beyond it kernels wrap silently). Pure math
+  pinned adapter-less: `scaling_limit_math_f3_f10`.
+* **F8 (mitosis round-trips) — shipped as a batched readback, NOT the
+  aborted device-patch kernel.** A first implementation added a
+  `k_mitosis_patch` kernel replaying the split on device from pre-staged
+  decision bits; it was removed as UNSOUND: `mitosis_split_row` decides each
+  pair against the mask state as mutated by all EARLIER pairs of the same
+  call (sequential dependency), so a single concurrent dispatch keyed on
+  pre-call state cannot reproduce the CPU decisions bit-exactly — and
+  per-pair device dispatches would reintroduce the round-trip cost being
+  optimized away. Shipped instead: the four structural tensors + D are read
+  back in ONE encoder (one submit/poll-wait instead of four) through a
+  dedicated 4-slot 256-aligned staging buffer, patched by the SHARED
+  `topo_ops::mitosis_apply` (bit-exact by construction), then uploaded.
+  Host-side transients per call are unchanged; the device round-trips drop
+  4 → 1 submit. Full patching (2·2N writes per pair per tensor) remains
+  possible as a per-pair sequential kernel chain and is recorded as future
+  work for the 8k rung.
+* **F12 (k_iso_decide full-row scan).** Row-OR accumulation without `break`
+  — result-identical to the CPU's short-circuiting `.all()` (verdict depends
+  only on whether ANY live entry exists in the row), no divergent-exit
+  hazard.
+* **M11 (readback hygiene).** `read_via`/`read_mapped_slice` return
+  `Result`: map errors are propagated (previously swallowed) and length
+  mismatches are loud (previously silently truncated via
+  `min(view.len())`, which could desynchronize CPU mirrors without a
+  diagnostic). Mapped ranges carry an explicit 256-B-aligned offset so the
+  batched mitosis slots share one staging buffer.
+* **M12/M13 (comments).** The `k_iso_apply` row/column overlap is documented
+  as a benign same-value double write; the WGSL header's "8 bytes per word"
+  (it is 4) and the slot/entry-point counts were corrected, and the W_eff
+  invariant is documented at the kernel.
+* **MatrixSnapshot::WEff.** New readback variant for the F1 pin. The GPU
+  returns its device `W_eff`; the CPU computes `W ⊙ M_edge` on demand (its
+  own field is debug-gated, review F13 — the on-demand product is the
+  invariant-4 value either way).

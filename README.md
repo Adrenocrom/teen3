@@ -37,7 +37,10 @@ kernel with 4 mode bindings and separate elementwise activation kernels):
 all N×N/B×N tensors live in device storage buffers, one B×256 readback per
 step, structural mitosis results are decided CPU-side (splitmix64 needs u64,
 which WGSL lacks) and uploaded — see the backend table and
-ARCHITECTURE.md §12.
+ARCHITECTURE.md §12. (Dispatch-slot note: the GPU driver stages 23 slots —
+`NUM_KERNELS = 23` — and the module declares 19+ distinct WGSL entry points;
+`k_gemm` and `k_copy` are dispatched from several slots each, so slot count
+≠ entry-point count; see IMPL_NOTES.md §4 for the full slot→entry map.)
 
 ## Quick start
 
@@ -129,17 +132,21 @@ ARCHITECTURE.md §11/§12.)
 |---|---|
 | `cpu` | Phase A reference (Vec-based, single-threaded, bit-exact determinism; full-state checkpoints) |
 | `gpu` | wgpu 24 adapter (Vulkan/Metal/DX12/GL/WebGPU); clear `no WebGPU adapter found — use --backend cpu` error when none; snapshot-only checkpoints |
-| `auto` | GPU first; on adapter failure falls back to CPU with an `eprintln!` warning |
+| `auto` | GPU first; on adapter failure falls back to CPU with an `eprintln!` warning (a **size-driven** failure — an adapter that cannot cover `4·n_max²` bytes per N×N tensor — reports the caps and the largest feasible n in the same warning, review F3/F14; `n_max > 65536` is refused up front, review F10) |
 | `both` (bench only) | runs the benchmark on cpu and gpu in sequence |
 
 The GPU backend pre-allocates ALL device buffers at build, dispatches the
 §5 cycle as WGSL compute kernels (`src/backend/shaders/teen3.wgsl`, 19 entry
-points, one 16×16-tiled GEMM kernel, separate elementwise activation
+points — dispatched from 23 driver slots, see IMPL_NOTES.md §4; one
+16×16-tiled GEMM kernel, separate elementwise activation
 kernels), and reproduces CPU semantics within the §10 tolerances (abs/rel
 ≤ 2e-3; measured: 1-step parity 3.7e-9, see IMPL_NOTES.md "Parity" for the
 documented chaotic multi-step drift). Mitosis topology mutations are decided
-CPU-side with the same splitmix64 hash as the CPU backend and uploaded
-(WGSL lacks u64 — documented deviation for structural ops; relaxation and
+CPU-side with the same splitmix64 hash as the CPU backend and applied through
+the shared `topo_ops::mitosis_apply` on tensors read back in ONE batched
+encoder (one submit per mitosis — review F8; WGSL lacks u64 and the split
+decisions are sequential in the mask state, so structural ops stay
+CPU-side — documented deviation; relaxation and
 learning run fully on the GPU).
 
 ## Checkpoints (Phase C)
@@ -151,13 +158,26 @@ loss trace continues **bit-identically** (test-asserted). Rules:
 
 * resumable files require `--backend cpu` (the GPU backend's state is
   upload-maintained; its `--save` files are snapshot-only — a warning is
-  printed and `--load` refuses them with a clear message);
+  printed and `--load` refuses them with a clear message; combining
+  `--load` with an explicit `--backend gpu|auto` is a hard CLI error —
+  resume is CPU-only);
 * `--load` restores corpus/cursors/seeds from the file; the CLI flags must
   still match the saved run's *configuration* (n_max/batch/seed/η/… —
   mismatches are diagnosed field-by-field; `--steps` is replaced by
   `--continue-steps`);
-* no checksum in v1: truncation is caught by the section table, silent
-  in-file bit corruption is not (documented limitation).
+* strictness: trailing bytes after the last section are rejected, section
+  lengths are cross-checked against the tag's shapes before any bulk parse,
+  array lengths use checked arithmetic, and a resumable file's loss trace
+  must have exactly `steps` entries; the restore sanitizes `W ⊙= M_edge`
+  (a no-op for well-formed files — invariant 3 is re-asserted even for a
+  corrupted one);
+* atomic + streaming: save writes a sibling temp file and renames it over
+  the target (a crash mid-write can never destroy the previous good file);
+  tensors stream straight into/out of the buffered file, so save/load peak
+  memory ≈ resident state + one tensor instead of ~3–4× resident;
+* no checksum in v1: truncation is caught by the section table (and the
+  exact-file-size check), silent in-file bit corruption is not (documented
+  limitation).
 
 ## Layout
 
@@ -169,14 +189,14 @@ src/
   data.rs                corpus loader / synthetic fallback; per-stream cursors
   readout.rs             softmax, inverse-CDF sampling, Utf8Masker (v2.0 §6 + E0/ED/F0/F4)
   engine.rs              Trainer (loss bpb, freq, LUTs, evolve scheduling) + Generator
-  checkpoint.rs          Phase-C TEENCPT1 save/load + resume (no new deps, §13)
+  checkpoint.rs          Phase-C TEENCPT1 save/load + resume (atomic + streamed; §13)
   backend/mod.rs         binding trait (§7) + dispatch (cpu | gpu | auto)
   backend/cpu.rs         reference 12-step train_cycle / 6-step infer_cycle (§5)
   backend/gpu.rs         Phase B wgpu backend (§5/§6 on the device)
   backend/topo_ops.rs    shared splitmix32 gate + mitosis/isolation helpers
-  backend/shaders/       teen3.wgsl (19 entry points; include_str!-loaded)
-tests/                   §10 suites: masker, invariants, evolution micro,
-                         integration + CLI-shaped smoke, checkpoint round-trips,
+  backend/shaders/       teen3.wgsl (19+ entry points across 23 dispatch slots; include_str!-loaded)
+tests/                   §10 suites: masker, invariants (incl. default-size + validate battery),
+                         evolution micro, integration + CLI-shaped smoke, checkpoint round-trips,
                          gpu parity (skips on adapter-less hosts)
 ```
 
@@ -188,21 +208,28 @@ Tests are the primary execution channel in this environment (no shell):
 cargo test
 ```
 
-Suites (82 total, all green): `tests/units.rs` (16: masker boundary battery
+Suites (104 total, all green): `tests/units.rs` (16: masker boundary battery
 incl. E0/ED/F0/F4/C0/C1/F5–FF, softmax/sampling, init reproducibility, sampler
-wrapping), `tests/invariants.rs` (8: §3 invariants 1–6 after init / steps /
-forced evolve, refractory-mode divergence, TBPTT, splitmix purity),
-`tests/evolution.rs` (8: exclusive mitosis split + bridge, metadata/cooldown
-tick, k_split cap, forced synaptogenesis, dead-edge aging + isolated-node
-death), `tests/integration.rs` (11: train smoke n_max=320/B=2/K=3 ×200 steps:
-finite bpp, S bounds, W symmetry, mask cleanliness; **bit-identical loss
-traces for identical seeds**; evolution schedule; generator UTF-8 validity +
-seed determinism; a **CLI-shaped 200-step smoke through the real
-`instantiate` dispatch**; a CPU-only `parity` stub-shape test), 
+wrapping), `tests/invariants.rs` (15: §3 invariants 1–6 after init / steps /
+forced evolve, refractory-mode divergence, TBPTT, splitmix purity, **the
+shipped default config (n_max=2048, B=16) run live: invariants + 12 steps +
+one full evolve**, the **M2 restore-sanitizer** corruption repair, and the
+**F11 validate() negative battery**), `tests/evolution.rs` (8: exclusive
+mitosis split + bridge, metadata/cooldown tick, k_split cap, forced
+synaptogenesis, dead-edge aging + isolated-node death, **EvolveReport counts
+against structural ground truth**), `tests/integration.rs` (13: train smoke
+n_max=320/B=2/K=3 ×200 steps: finite bpp, S bounds, W symmetry, mask
+cleanliness; **bit-identical loss traces for identical seeds**; **actual
+divergence assertion for different seeds**; evolution schedule; generator
+UTF-8 validity + seed determinism; **the F4 memory-participation regression
+(reset-once vs always-reset inference)**; **the F5 no-re-kill regression
+through `Trainer::evolve`**; a **CLI-shaped 200-step smoke through the real
+`instantiate` dispatch**; a CPU-only `parity` stub-shape test),
 `tests/checkpoint.rs` (7: **bit-identical save→load→continue across an evolve
-boundary**, state-twin determinism incl. generation, CLI `Box<dyn Backend>`
-round-trip, snapshot-format export for hook-less backends + resume refusal,
-corruption/foreign-file rejection, tag semantics, full-state round-trip),
+boundary**, state-twin determinism incl. generation with **strict UTF-8
+tail-trimmed validation**, CLI `Box<dyn Backend>` round-trip, snapshot-format
+export for hook-less backends + resume refusal, corruption/foreign-file
+rejection, tag semantics, full-state round-trip),
 `tests/gpu_parity.rs` (6: contract parity at 1 step + forced evolve and 3
 steps at 2e-3; identical M_edge masks; documented 12-step drift bound;
 bit-identical same-seed GPU reruns; §3 invariants on GPU tensors; GPU UTF-8
@@ -210,13 +237,17 @@ generation. On machines **without a GPU adapter every GPU-dependent test
 prints `skipping: no WebGPU adapter` and passes**) — the WGSL module itself is
 still validated adapter-less through the naga-based
 `backend::contract_tests::wgsl_module_validates` test so shader regressions
-never slip through, plus 26 lib unit tests (masker/sampler/engine LUTs, CPU
-W_eff/gated-decay/exclusive-split/directed-bridge privates, GPU kernel
-contract probe, splitmix32↔WGSL contract).
+never slip through, plus 28 lib unit tests (masker/sampler/engine LUTs, GPU
+kernel contract probes incl. the F1 `W_eff`-tracks-`W` pin and the F3/F10
+scaling-limit math, splitmix32↔WGSL contract) and 10 bin unit tests
+(prompt parsing incl. the F9 non-hex-Unicode clean-error regression).
 
 The CPU backend additionally carries private-field unit tests (W_eff rebuild,
 gated decay formula, exclusive split, directed-bridge semantics); the GPU
-backend a kernel-contract probe (BuildG/HebbDw self-consistency, adapter-gated).
+backend the kernel-contract probe (BuildG/HebbDw self-consistency,
+adapter-gated) and the F1 pin (`W_eff == W ⊙ M_edge` after Hebbian updates
+with NO evolve-path rebuild in between — the test that would have caught the
+review's headline defect).
 
 ## Known limitations
 
@@ -225,8 +256,9 @@ backend a kernel-contract probe (BuildG/HebbDw self-consistency, adapter-gated).
   universally-supported storage type; `shader-f16` is a separate feature and
   packed-bf16 arithmetic would change every kernel's accumulation semantics).
   Both backends keep f32; memory cost is therefore 4 bytes × (tensor count ×
-  N² + …) — e.g. the default n_max=2048 config allocates ~13 N×N f32 tensors
-  (~215 MiB) on the GPU. Documented in §9/§12 as future work.
+  N² + …) — e.g. the default n_max=2048 config allocates 9 N²-class f32/u32
+  tensors (W, T, M_edge, W_eff, age, DW, DT, C, syn_dec ≈ 161 MiB) on the
+  GPU. Documented in §9/§12 as future work.
 * **Single-step parity horizon.** CPU↔GPU parity is contract-verified only at
   the "parity after single steps" horizon (1 train step + forced evolve; 3
   steps), not over long runs: the §5 nudge knife-edge (`S_free > 0`) can

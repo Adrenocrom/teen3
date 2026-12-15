@@ -45,6 +45,12 @@ pub struct TrainerStats {
     pub pruned_edges: usize,
     pub killed_nodes: usize,
     pub resets_issued: usize,
+    /// review M7: mitoses whose parent candidates were dropped because the
+    /// free-slot list (engine slots with `m_node == 0`) ran out — previously
+    /// this truncation was silent. Diagnostic for growth pressure: a
+    /// persistently rising counter means the growth budget is starved of
+    /// slots (kill/re-kills should be rare after review F5).
+    pub mitoses_dropped: usize,
 }
 
 /// The training loop.
@@ -75,8 +81,14 @@ impl<B: Backend> Trainer<B> {
 
     /// Deterministic one-shot constructor: init_graph-derived topology +
     /// corpus-resolved sampler.
+    ///
+    /// review M8: no own `validate()` call — `init_graph` (its first
+    /// statement) validates the very same config before any RNG work, and
+    /// `Trainer::new` below re-validates; the duplicated call added nothing
+    /// (validation is side-effect-free) and is the only one removed here.
+    /// `Trainer::new` keeps its own check: it is public and the validation
+    /// entry point for callers that build `topo`/`backend` themselves.
     pub fn from_config(cfg: SimConfig, corpus: Vec<u8>) -> Result<Self> {
-        cfg.validate()?;
         let (topo, _) = init_graph(cfg.seed, &cfg)?;
         let sampler = ByteSampler::new(corpus, cfg.batch, cfg.seed);
         let backend = B::build(&cfg, &topo, cfg.seed)?;
@@ -196,15 +208,13 @@ impl<B: Backend> Trainer<B> {
     /// Topological evolution (every M steps). Returns the number of mitoses.
     pub fn evolve(&mut self) -> Result<usize> {
         let p = self.cfg.evolve.clone();
-        let n = self.cfg.n_max;
-        let batch = self.cfg.batch;
 
         // Refresh engine-side dissonance from the backend.
         let d = self.backend.read_dissonance()?;
         self.topo.dissonance.copy_from_slice(&d);
 
         // ---- mitosis candidate selection (top-k among eligible hiddens) ----
-        let mut candidates: Vec<usize> = (256..n)
+        let mut candidates: Vec<usize> = (256..self.cfg.n_max)
             .filter(|&i| {
                 self.topo.m_node[i] == 1.0 && self.topo.cooldown[i] == 0 && self.topo.dissonance[i] > p.theta_split
             })
@@ -219,10 +229,17 @@ impl<B: Backend> Trainer<B> {
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         if !candidates.is_empty() {
             // Children = first free slots (m_node == 0), ≥ 256 (anchors never die).
-            let free: Vec<usize> = (256..n).filter(|&i| self.topo.m_node[i] == 0.0).collect();
+            let free: Vec<usize> = (256..self.cfg.n_max)
+                .filter(|&i| self.topo.m_node[i] == 0.0)
+                .collect();
             let mut fit = free.iter();
             for &parent in &candidates {
-                let Some(&child) = fit.next() else { break };
+                // review M7: free-slot exhaustion is no longer silent —
+                // remaining candidates are counted in `mitoses_dropped`.
+                let Some(&child) = fit.next() else {
+                    self.stats.mitoses_dropped += candidates.len() - pairs.len();
+                    break;
+                };
                 pairs.push((parent as u32, child as u32));
                 // Metadata mutation (v2.1 §4.1):
                 // deterministic N(0, σ) via splitmix64 (Phase B parity).
@@ -249,28 +266,75 @@ impl<B: Backend> Trainer<B> {
         // ---- synaptogenesis + pruning ----
         let report = self.backend.synaptogenesis_and_prune(&p)?;
 
+        // review F5: the prune sweep killed isolated hidden nodes by mutating
+        // the backend's OWN m_node mirror (topo_ops::isolated_fixpoint /
+        // WGSL k_iso_apply) and zeroed each killed node's dissonance (cpu.rs
+        // post-kill reset; GPU k_iso_apply `ia_d[i] = 0.0`). Mirror EXACTLY
+        // these two things into the engine topology BEFORE the final
+        // sync_topo — the engine's stale m_node == 1.0 previously resurrected
+        // zombied slots on every sync (growth-capacity leak + re-kill churn +
+        // dropped post-kill resets). Nothing else is mutated backend-side
+        // (base_decay / bias / cooldown remain engine-authored) — mirrored
+        // here only what isolated_fixpoint + the k_iso_apply kernel write.
+        // Backends that report killed counts without ids (GPU today) keep the
+        // pre-F5 behavior for their slots until id readback lands there.
+        for &i in &report.killed_ids {
+            self.topo.m_node[i] = 0.0;
+            self.topo.dissonance[i] = 0.0;
+        }
+
         // Engine-side cooldown tick every evolution: C ← max(0, C − M).
+        // review F11: saturating u32 conversion — `topology_period` is usize
+        // but cooldown counters are u32; the old `as u32` silently TRUNCATED
+        // over-u32 values (usize::MAX → u32::MAX), turning the tick into
+        // "cooldown ≈ u32::MAX − M" instead of a no-op. validate() now
+        // REJECTS topology_period > u32::MAX, so every validated path hits
+        // the try_from Ok arm; the saturating arm is a defensive no-panic
+        // net that also gives over-range periods the sane reading ("absorb
+        // the whole counter") instead of a wrong truncated tick if such a
+        // config ever bypasses validate() (e.g. a hand-built Trainer behind
+        // a future non-validating constructor). The CLI parity helper's
+        // usize::MAX "never auto-evolve" sentinel must be expressed as
+        // `u32::MAX as usize` by its owner (main.rs/tests, not this file).
+        let period = u32::try_from(self.cfg.topology_period).unwrap_or(u32::MAX);
         for c in self.topo.cooldown.iter_mut() {
-            *c = c.saturating_sub(self.cfg.topology_period as u32);
+            *c = c.saturating_sub(period);
         }
 
         // Propagate the backend's structural evolution back into the engine
-        // mirror: read dissonance again if mitosis happened this call (it was
-        // zeroed both sides), and sync the metadata down so the backend's
-        // m_node/bias/decay mirror matches post-prune reality.
+        // mirror: read dissonance again if mitosis happened or nodes were
+        // killed this call, and sync the metadata down so the backend's
+        // m_node/bias/decay mirror matches post-prune reality, now INCLUDING
+        // the mirrored kills above (review F5).
         if pairs.len() + report.killed_nodes > 0 {
             let d2 = self.backend.read_dissonance()?;
             self.topo.dissonance.copy_from_slice(&d2);
+            // Re-assert the post-kill D resets AFTER the re-read: the copy
+            // above should already carry 0.0 for killed nodes (the backend
+            // zeroed them), but re-applying keeps the F5 mirror independent
+            // of backend read-order and correct even if a backend defers its
+            // resets to the next read.
+            for &i in &report.killed_ids {
+                self.topo.dissonance[i] = 0.0;
+            }
         }
-        // sync m_node etc. (backend mutated nothing but its own tensor masks;
-        // metadata authority remains the engine).
+        // sync the engine metadata down (review F5, corrected comment: the
+        // backend DID mutate its own tensor masks and its m_node mirror for
+        // pruned/killed nodes; the engine consumes the killed ids above and
+        // mirrors those deaths, so pushing its topology now propagates a
+        // consistent post-evolve state instead of resurrecting zombied slots
+        // — metadata authority stays with the engine).
         self.backend.sync_topo(&self.topo)?;
 
         self.stats.evolve_calls += 1;
         self.stats.bridges += report.bridges;
         self.stats.pruned_edges += report.pruned_edges;
+        // Kill accounting stays count-only (review F5): ids are consumed
+        // above for the mirror; the count is no longer inflated by re-kills
+        // because killed slots now leave the engine's m_node at 0.0 and can
+        // never host a revived-but-empty node that the next evolve would
+        // kill a second time.
         self.stats.killed_nodes += report.killed_nodes;
-        let _ = (n, batch);
         Ok(pairs.len())
     }
 
@@ -327,9 +391,20 @@ impl<B: Backend> Generator<B> {
 
     /// Generates `n` bytes, returning them (valid UTF-8 sequence-wise; every
     /// byte satisfied the current mask when accepted).
+    ///
+    /// review F4: state is cleared ONCE before the first sample and then
+    /// CARRIED across steps (`reset = [false; 1]` thereafter). The old code
+    /// passed `reset = [true; 1]` on EVERY call, wiping S/S_old/R each cycle —
+    /// the gated memory shift was a no-op, `S_old @ T` contributed nothing and
+    /// the refractory history never accumulated, reducing generation to a
+    /// per-byte Markov sampler over the trained W/T that was never actually
+    /// read. `reset = true` on the very first sample only guarantees a
+    /// deterministic (stateless-prompt-free) starting point; every later step
+    /// conditions on the full evolved state, so generation now exercises the
+    /// same dynamics as training inference.
     pub fn generate(&mut self, n: usize) -> Result<Vec<u8>> {
-        let reset = [true; 1];
-        for _ in 0..n {
+        for step in 0..n {
+            let reset = [step == 0; 1];
             let anchors = {
                 let inputs = [self.input];
                 let a = self.backend.infer_step(&inputs, &reset)?;

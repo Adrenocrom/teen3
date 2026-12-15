@@ -1,10 +1,12 @@
 // ============================================================================
 // teen3.wgsl — TEEN-UTF8 GPU compute kernels (Phase B, wgpu 24 / WGSL).
 //
-// One module, 19 entry points (one per §5 cycle op / §6 topology op). Loaded via
-// `include_str!` from backend/gpu.rs; parse+validate is also run through naga at
-// build time so WGSL errors surface as anyhow diagnostics (and as a plain unit
-// test on adapter-less machines).
+// One module, 19 entry points (23 dispatch slots in gpu.rs — the tiled GEMM
+// and the copy kernel each serve several slots via the uniform `mode` flag or
+// the attached buffers). Loaded via `include_str!` from backend/gpu.rs;
+// parse+validate is also run through naga at build time so WGSL errors
+// surface as anyhow diagnostics (and as a plain unit test on adapter-less
+// machines).
 //
 // Conventions
 // -----------
@@ -12,22 +14,37 @@
 //   `[i*N + j]` for N×N tensors and `[b*N + i]` for B×N tensors — exactly the
 //   CPU backend's layout (ARCHITECTURE.md §3).
 // * Every entry point takes a 64-byte uniform `Sim` block at binding 0, bound
-//   with a DYNAMIC offset into a 16×256-byte params buffer (WebGPU fixes the
-//   uniform offset alignment at 256).
+//   with a DYNAMIC offset into a 23×256-byte params buffer (NUM_KERNELS = 23
+//   dispatch slots; WebGPU fixes the uniform offset alignment at 256, so only
+//   the first 64 bytes of each slot carry the Sim payload — the rest is
+//   padding).
 // * `node_meta` [0..N) = m_node, [N..2N) = bias (pinned 0.0, spec has no bias
 //   learning rule), [2N..3N) = base_decay.
 // * Byte-packed input buffers: inputs8/prev8/targets8 hold one u8 per stream
-//   packed little-endian into u32 words (8 bytes per word); reset32 holds one
-//   bit per stream. (The Rust packer `pack_bytes`/`pack_bits` matches.)
+//   packed little-endian into u32 words (4 bytes per word — the Rust packer
+//   `pack_bytes`/`pack_bits` in gpu.rs matches exactly; 8 bytes per word
+//   would be WRONG and silently break parity, so do not "fix" the kernel
+//   extraction to match a stale comment). reset32 holds one bit per stream.
+// * W_eff invariant (review F1): `W_eff == W` at every write site — kept
+//   incrementally by `k_hebb_apply_w` (Hebbian writes) and `k_prune` (kill
+//   zero sites), with a full `k_w_eff` rebuild as the authority after every
+//   structural mutation (evolve path after prune/kill — review F2 guarantees
+//   its uniform slot is STAGED — and after the mitosis patch uploads). With
+//   invariant 3 (`W ⊙ ¬M_edge == 0`) this is well-defined for every
+//   well-formed state.
 // * ALL storage bindings are declared `read_write` so ONE shared bind-group
 //   layout covers every entry point; kernels that only read a buffer simply
 //   never store to it. This sacrifices the read-only fast path in exchange
-//   for a single pipeline-layout/pipeline-cache shared by all 19 entry
-//   points (documented in IMPL_NOTES.md Phase B).
+//   for a single pipeline-layout/pipeline-cache shared by all entry points
+//   (documented in IMPL_NOTES.md Phase B).
 // * WGSL has no u64: deterministic decisions that the CPU makes with
-//   splitmix64 (mitosis split) stay CPU-side (uploads); the synaptogenesis
-//   gate uses a 32-bit splitmix32 chain mirrored bit-exactly in
-//   `backend::topo_ops` (documented in IMPL_NOTES.md Phase B).
+//   splitmix64 (mitosis split) stay CPU-side (the structural tensors are read
+//   back in ONE batched submit and patched in Rust through the SHARED
+//   `topo_ops::mitosis_apply` — the per-pair split decisions are sequential
+//   in the mask state, so one concurrent device dispatch cannot reproduce
+//   them bit-exactly); the synaptogenesis gate uses
+//   a 32-bit splitmix32 chain mirrored bit-exactly in `backend::topo_ops`
+//   (documented in IMPL_NOTES.md Phase B).
 // * GEMM kernels are classic 16×16 tiled, 256 threads per workgroup
 //   (16×16), workgroup-memory staging, bounds-checked loads/stores; element
 //   activation/lifetime math is separate kernels (never fused into the GEMM).
@@ -46,7 +63,7 @@ struct Sim {
     f1: f32,       // kernel-dependent scalar (weak_t / ...)
     f2: f32,       // kernel-dependent scalar
     f3: f32,       // kernel-dependent scalar
-    i0: u32,       // kernel-dependent int (e.g. synaptogenesis salt)
+    i0: u32,       // kernel-dependent int (e.g. synaptogenesis salt / pair count)
     i1: u32,       // kernel-dependent int (e.g. synaptogenesis u31 threshold)
     i2: u32,
     i3: u32,       // kernel-dependent int (e.g. age_max)
@@ -428,11 +445,18 @@ fn k_hebb_dw(
 // ---------------------------------------------------------------------------
 // k_hebb_apply_w — §5 step 11: W += sym(DW)⊙M_edge, both orientations,
 // diagonal forced 0 (i<j ownership avoids write races; invariant 1).
+// W_eff is maintained INCREMENTALLY here (review F1): every masked-in write
+// of W writes the same value to BOTH orientations of W_eff, at exactly the
+// site/order where W is written. Invariant: W_eff == W everywhere (with
+// invariant 3 — W ⊙ ¬M_edge == 0 — this equals W_eff = W ⊙ M_edge at all
+// times); the evolve path additionally runs a full `k_w_eff` rebuild
+// (belt-and-braces).
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> hw_w: array<f32>;
 @group(0) @binding(2) var<storage, read_write> hw_dw: array<f32>;
 @group(0) @binding(3) var<storage, read_write> hw_m: array<f32>;
+@group(0) @binding(4) var<storage, read_write> hw_we: array<f32>;   // W_eff (F1)
 
 @compute @workgroup_size(16, 16)
 fn k_hebb_apply_w(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -442,6 +466,8 @@ fn k_hebb_apply_w(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= n) || (j >= n) { return; }
     if (i == j) {
         hw_w[i * n + j] = 0.0;
+        // review F1: W_eff mirrors W (diag forced 0 as well).
+        hw_we[i * n + j] = 0.0;
         return;
     }
     if (j < i) { return; }
@@ -452,6 +478,10 @@ fn k_hebb_apply_w(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wv = hw_w[idx] + d;
         hw_w[idx] = wv;
         hw_w[j * n + i] = wv;
+        // review F1: W_eff gets the SAME value at BOTH orientations, exactly
+        // where/when W is written (W_eff is symmetric like W, diag 0).
+        hw_we[idx] = wv;
+        hw_we[j * n + i] = wv;
     }
 }
 
@@ -572,7 +602,9 @@ fn k_synapto_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 // k_prune — §6 age pruning: weak = |W|<weak_w ∧ |T|<weak_t ∧ M_edge==1 (i<j
 // orientation only); age = (age+1)·weak else 0 (mirrored to both
 // orientations); kill above age_max (mask cleared, W/T/age zeroed both
-// orientations, counted once per unordered pair).
+// orientations, counted once per unordered pair). W_eff is zeroed at the
+// same kill sites as W (review F1 incremental maintenance; the full
+// `k_w_eff` rebuild follows later in the same evolve encoder anyway).
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> pr_w: array<f32>;
@@ -580,6 +612,7 @@ fn k_synapto_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(3) var<storage, read_write> pr_m: array<f32>;
 @group(0) @binding(4) var<storage, read_write> pr_age: array<f32>;
 @group(0) @binding(5) var<storage, read_write> pr_cnt: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> pr_we: array<f32>;   // W_eff (F1)
 
 @compute @workgroup_size(16, 16)
 fn k_prune(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -613,6 +646,9 @@ fn k_prune(@builtin(global_invocation_id) gid: vec3<u32>) {
         pr_t[idxr] = 0.0;
         pr_age[idx] = 0.0;
         pr_age[idxr] = 0.0;
+        // review F1: W_eff dies together with W, both orientations.
+        pr_we[idx] = 0.0;
+        pr_we[idxr] = 0.0;
         atomicAdd(&pr_cnt[1], 1u);
     }
 }
@@ -620,6 +656,11 @@ fn k_prune(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 // k_iso_decide — §6 isolated-hidden detection (fixpoint pass; see
 // IMPL_NOTES.md Phase B for the CPU-sweep vs GPU-fixpoint deviation note).
+// Decision semantics are the CPU's short-circuiting `.all()` exactly: the
+// verdict depends only on whether ANY live edge entry exists in the row
+// (`j == i || m_edge[i*n+j] == 0.0` for all j). review F12: a full-row OR
+// accumulation (no divergent `break`; WGSL-safe) yields the identical result
+// while reading every column unconditionally.
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> is_m: array<f32>;
@@ -633,18 +674,26 @@ fn k_iso_decide(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= n) { return; }
     var dec: u32 = 0u;
     if (i >= 256u) && (i < n) && (is_meta[i] == 1.0) {
-        var empty = true;
+        // review F12: row-OR scan (parity-identical to the CPU's `.all()`
+        // predicate; no early exit / no cross-lane break in WGSL).
+        var any_alive = false;
         for (var j: u32 = 0u; j < n; j = j + 1u) {
-            if ((j != i) && (is_m[i * n + j] != 0.0)) { empty = false; }
+            if ((j != i) && (is_m[i * n + j] != 0.0)) { any_alive = true; }
         }
-        if (empty) { dec = 1u; }
+        if (any_alive == false) { dec = 1u; }
     }
     is_dec[i] = dec;
 }
 
 // ---------------------------------------------------------------------------
 // k_iso_apply — §6 isolated-hidden kill: m_node=0, D=0, rows/cols of
-// W/T/M_edge/age zeroed both orientations, counted once per node.
+// W/T/M_edge/age zeroed both orientations, counted once per node. The
+// row/column double-write at the four (i,i) corner cells writes the SAME
+// value 0.0 twice (M12: benign single-valued overlap — no atomicity issue,
+// the value written is identical). `W_eff` is corrected by the `k_w_eff`
+// rebuild that always follows this kernel in the same evolve encoder
+// (review F2 staging; the row+col write pattern would need a 9th storage
+// binding, beyond WebGPU's portable max of 8 — hence the rebuild here).
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> ia_dec: array<u32>;
@@ -678,7 +727,12 @@ fn k_iso_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// k_w_eff — W_eff = W ⊙ M_edge (rebuilt after init and after every mutation).
+// k_w_eff — W_eff = W ⊙ M_edge (full rebuild: after init and after every
+// mutation — the authority on top of the incremental F1 maintenance inside
+// k_hebb_apply_w / k_prune, and the direct consequence of the mitosis
+// uploads; note the SIM.slice must be STAGED before dispatch (uniform n≠0),
+// which the evolve path guarantees via `stage_sim(Kernel::WEff, ...)` —
+// review F2).
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> we_w: array<f32>;
@@ -696,7 +750,8 @@ fn k_w_eff(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// k_copy — elementwise copy (used for §5 steps 9/12: S_clamped = S).
+// k_copy — elementwise copy (used for §5 steps 9/12: S_clamped = S, and as
+// the u32 staging-block upload target of the mitosis decision bits).
 // ---------------------------------------------------------------------------
 
 @group(0) @binding(1) var<storage, read_write> cp_src: array<f32>;

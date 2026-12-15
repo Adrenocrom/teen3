@@ -194,9 +194,23 @@ fn restored_state_fully_determines_step_and_generation() {
         outputs.push(g.generate(16).unwrap());
     }
     assert_eq!(outputs[0], outputs[1], "generation from restored state is deterministic");
-    let tail_ok = std::str::from_utf8(&outputs[0]);
-    assert!(tail_ok.is_ok() || format!("{tail_ok:?}").contains("incomplete"),
-            "generation should be (near-)valid UTF-8");
+    // T2 repair (review §5): the old escape hatch asserted on the DEBUG string
+    // of a Result<Utf8Error> containing "incomplete" — unreachable (Utf8Error's
+    // Debug is `Utf8Error { valid_up_to: N, error_len: _ }`, never spelled
+    // "incomplete"), so invalid UTF-8 would have gone UNDETECTED. The correct
+    // mechanism is the Generator's own tail accounting: trim
+    // `incomplete_tail_len()` bytes, then require strict validity.
+    let tail = {
+        let mut be = CpuBackend::build(&gen_cfg, &empty_topo(), gen_cfg.seed).unwrap();
+        be.restore_full_state(&snap).unwrap();
+        be.sync_topo(&t.topology().clone()).unwrap();
+        let mut g = Generator::new(gen_cfg.clone(), be, b"Hal").unwrap();
+        g.generate(16).unwrap();
+        g.incomplete_tail_len()
+    };
+    let trimmed = &outputs[0][..outputs[0].len() - tail];
+    std::str::from_utf8(trimmed)
+        .unwrap_or_else(|e| panic!("generation (minus {tail}-byte incomplete tail) must be VALID UTF-8, got Utf8Error({e:?})"));
 }
 
 fn empty_topo() -> Topology {

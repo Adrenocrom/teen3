@@ -1,6 +1,5 @@
 //! Phase B GPU tests: adapter-less machines SKIP gracefully (never fail);
 #![recursion_limit = "512"]
-//! Phase B GPU tests: adapter-less machines SKIP gracefully (never fail);
 //! with an adapter they verify CPU↔GPU parity, determinism and the §3
 //! invariants on GPU-resident tensors.
 //!
@@ -35,8 +34,11 @@ use teen3::data::ByteSampler;
 use teen3::engine::Trainer;
 use teen3::topology::init_graph;
 
+extern crate teen3;
+/// Shared §10 invariant helper (tests/common/mod.rs) — declared via #[path] so
+/// the module name matches the other suites (`common`).
 #[path = "common/mod.rs"]
-mod teen3_common;
+mod common;
 
 /// Contract tolerance (abs/rel ≤ 2e-3, §10).
 const ABS_TOL: f32 = 2e-3;
@@ -259,7 +261,7 @@ fn gpu_invariants_hold_after_steps_and_evolve() {
         }
     }
     let topo_now = trainer.topology().clone();
-    teen3_common::check_invariants(trainer.backend_mut(), &topo_now)
+    common::check_invariants(trainer.backend_mut(), &topo_now)
         .expect("§3 invariants must hold on GPU tensors");
 }
 
@@ -301,7 +303,10 @@ fn parity_cli_config_two_steps_plus_forced_evolve() {
         seed: 42,
         k_free: 5,
         k_clamp: 3,
-        topology_period: usize::MAX,
+        // parity's "never auto-evolve" sentinel must stay u32-representable
+        // (the review's F11 validate() contract rejects topology_period >
+        // u32::MAX; the CLI parity command itself uses `u32::MAX as usize`).
+        topology_period: u32::MAX as usize,
         evolve: teen3::config::EvolveParams {
             theta_split: -1.0,
             ..Default::default()

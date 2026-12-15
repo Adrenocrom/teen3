@@ -107,6 +107,20 @@ pub fn mitosis_apply(
     age: &mut [f32],
     d: &mut [f32],
 ) -> anyhow::Result<()> {
+    // review M15: documented engine invariant — one call never splits the same
+    // parent (or uses the same child) twice; mitosis_split_row hashes row
+    // `parent` against the PRE-CALL mask, so a duplicated parent would apply
+    // the second split to already-re-parented edges (silently different
+    // structure than the engine's top-k assumption). Pinned debug-side; the
+    // engine cannot produce duplicates (it appends distinct candidates and
+    // pops distinct free slots).
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::new();
+            pairs.iter().all(|&(p, _)| seen.insert(p))
+        },
+        "mitosis_apply: duplicate parent in one call (engine invariant)"
+    );
     for &(pu, cu) in pairs {
         let (p, c) = (pu as usize, cu as usize);
         if p == c || p < 256 || c < 256 || p >= n || c >= n {
@@ -146,6 +160,14 @@ pub fn mitosis_apply(
         m_edge[c * n + p] = 1.0;
         w[p * n + c] = 0.05;
         w[c * n + p] = 0.05;
+        // review M15 (documented, NOT changed): after the split, the
+        // parent-side entries under the CLEARED mask (m_edge[p,j] == 0 with
+        // j now owned by the child) can retain their pre-move `age` values —
+        // masked-out dead weight that no relaxation ever reads. The next
+        // prune sweep zeroes them unconditionally (`m_edge[idx] == 0.0 ⇒
+        // age = 0` both orientations), so leaving them here keeps the §6
+        // structural sequence bit-identical on both backends (the GPU k_mit
+        // upload path has the same behaviour).
         age[p * n + c] = 0.0;
         age[c * n + p] = 0.0;
         d[p] = 0.0;

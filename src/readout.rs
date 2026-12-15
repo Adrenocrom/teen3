@@ -11,8 +11,19 @@ use crate::config::SimConfig;
 
 /// Numerically stable temperature softmax. Returns raw (unnormalized) exps;
 /// `apply_logits_mask` pre-masks so masked entries get weight 0.
+///
+/// review M10a: checked access — no more take-then-index. `logits.len() < 256`
+/// is a caller bug, so it is pinned by a `debug_assert!` (fires in debug
+/// builds); in release the missing tail is treated as `-inf` (fully masked)
+/// instead of panicking. All internal callers pass full 256-entry buffers;
+/// the check exists because the function is `pub` and takes a slice.
 pub fn softmax_weights(logits: &[f32], temperature: f32) -> [f32; 256] {
     debug_assert!(temperature > 0.0);
+    debug_assert!(
+        logits.len() >= 256,
+        "softmax_weights: logits slice has {} entries, expected 256",
+        logits.len()
+    );
     let inv_t = 1.0 / temperature;
     // max for stability (masked entries are f32::NEG_INFINITY).
     let mut max = f32::NEG_INFINITY;
@@ -27,7 +38,8 @@ pub fn softmax_weights(logits: &[f32], temperature: f32) -> [f32; 256] {
     }
     let mut w = [0.0f32; 256];
     for (i, c) in w.iter_mut().enumerate() {
-        let l = logits[i];
+        // review M10a: bounds-checked read (was `logits[i]`).
+        let l = logits.get(i).copied().unwrap_or(f32::NEG_INFINITY);
         *c = if l.is_finite() {
             (l * inv_t - max * inv_t).exp()
         } else {
@@ -52,6 +64,26 @@ pub fn normalize(weights: &[f32; 256]) -> [f32; 256] {
 
 /// Sample an index from a probability distribution with `rng` (deterministic
 /// inverse-CDF using a single f32 draw in [0,1)).
+///
+/// review M10c: the tail fallback previously returned hard-coded byte 255 —
+/// an ALWAYS-INVALID UTF-8 lead (its slot is masked by `Utf8Masker` in every
+/// decoder phase), so triggering it would inject an illegal byte into an
+/// otherwise gate-checked stream. It can be reached when f32 accumulation
+/// rounds the total just below the uniform draw `u ∈ [0, 1)` (or when the
+/// top masses underflowed to 0 through `exp`), i.e. exactly when the CDF is
+/// numerically incomplete — not when the distribution puts its mass on
+/// byte 255. Replacement (chosen): a deterministic scan for the FIRST
+/// highest-probability byte, which is by construction a mass-bearing slot of
+/// the given distribution (after `normalize`, at least one probability is > 0
+/// whenever the weights sum is finite-positive); for the degenerate
+/// all-zeros input it returns 0 (NUL — always-valid ASCII, and permitted in
+/// the masker's ground phase), keeping the total order stable. No mask is
+/// consulted inside this free function (none is in scope); the legality
+/// argument for the reachable flow is that the distribution passed by
+/// `Utf8Masker::sample` is already mask-filtered (illegal bytes carry
+/// probability exactly 0), so the argmax of that distribution can never be a
+/// masked byte — the fallback is legal-by-construction, not just "probably
+/// legal".
 pub fn sample_from(probs: &[f32; 256], rng: &mut impl rand::Rng) -> usize {
     let u: f32 = rng.gen::<f32>();
     let mut acc = 0.0f32;
@@ -61,11 +93,17 @@ pub fn sample_from(probs: &[f32; 256], rng: &mut impl rand::Rng) -> usize {
             return i;
         }
     }
-    // Rounding slack: fall back to the last nonzero entry.
-    (0..256)
-        .rev()
-        .find(|&i| probs[i] > 0.0)
-        .unwrap_or(255)
+    // Rounding slack (review M10c): fall back to the highest-probability
+    // (first-max) byte instead of the illegal hard-coded 255.
+    let mut best = 0usize;
+    let mut best_p = probs[0];
+    for (i, &p) in probs.iter().enumerate().skip(1) {
+        if p > best_p {
+            best = i;
+            best_p = p;
+        }
+    }
+    best
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +244,22 @@ impl Utf8Masker {
     }
 
     /// Convenience: mask logits and record the rejection count.
+    ///
+    /// review M10b — verified CORRECT for the engine's usage; documented, not
+    /// "fixed". Facts (read against `masked_logits`, the engine's only
+    /// caller): (1) `apply_mask` is NOT additive — it writes an exact
+    /// assignment `*slot = f32::NEG_INFINITY`, so pre-masked slots (the
+    /// input-anchor exclusion applied by `masked_logits`) are overwritten
+    /// with the identical value: idempotent, no numerical double-mask and no
+    /// within-call double increment (each slot is visited exactly once per
+    /// call). (2) The counter therefore counts THIS mask's enforcement
+    /// events: a slot already at −inf from the input-anchor exclusion can
+    /// only be in the iterated set if `mask_next()` also disallows it — the
+    /// UTF-8 mask would genuinely refuse that byte, so attributing it to
+    /// `masked_count` is consistent with "bytes rejected by the UTF-8 mask",
+    /// not a double count of the input-exclusion mechanism. Skipping the
+    /// pre-masked slot instead would UNDER-count (hide a real UTF-8
+    /// rejection because a different mechanism caught it first).
     pub fn apply_mask(&mut self, logits: &mut [f32]) {
         let m = self.mask_next();
         for (i, slot) in logits.iter_mut().enumerate().take(256) {

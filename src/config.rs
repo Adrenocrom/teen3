@@ -130,6 +130,15 @@ impl Default for SimConfig {
 
 impl SimConfig {
     /// Validates cross-field invariants; called by the engine, backends and CLI.
+    ///
+    /// review F11 additions: decay clip bounds (the gated memory shift
+    /// multiplies live states by α_eff built from `decay_min`/`decay_max`, so
+    /// an unbounded decay_max breaks the S ∈ [−1,1] binding invariant),
+    /// `freq_init ∈ (0,1]` (else the η/normalization LUTs sqrt a negative
+    /// number → NaN poisons the whole run), NaN rejection for the evolution
+    /// thresholds (NaN θ_split silently kills evolution: every candidate
+    /// filter is false), and a u32-representability bound on
+    /// `topology_period` (cooldowns and the evolve tick are u32).
     pub fn validate(&self) -> Result<()> {
         if self.n_init == 0 {
             bail!("n_init must be >= 1");
@@ -175,8 +184,63 @@ impl SimConfig {
         if self.topology_period == 0 {
             bail!("topology_period must be >= 1");
         }
-        if !(self.evolve.decay_min >= 0.0 && self.evolve.decay_min < self.evolve.decay_max) {
-            bail!("evolve.decay_min must be >= 0 and < decay_max");
+        // review F11: the cooldown tick is u32 math engine-side; a period
+        // beyond u32::MAX cannot round-trip a saturation tick sensibly.
+        // (usize::MAX configs — e.g. the CLI parity helper's "never
+        // auto-evolve" sentinel — must be expressed as u32::MAX instead.)
+        if u32::try_from(self.topology_period).is_err() {
+            bail!(
+                "topology_period ({}) must be <= {} (u32::MAX; cooldown counters are u32)",
+                self.topology_period,
+                u32::MAX
+            );
+        }
+        // review F11: both clip bounds live in [0, 1] and are ordered. The
+        // gated memory shift builds α_eff = α + (1−α)·s²·0.5 from these
+        // bounds; decay_max > 1 would multiply states by α_eff > 1 and break
+        // the S ∈ [−1, 1] binding invariant. is_finite() is explicit because
+        // NaN/∞ comparisons are never true — a bare `< 0.0 || > 1.0` range
+        // check would let NaN slip through both arms.
+        if !self.evolve.decay_min.is_finite() || self.evolve.decay_min < 0.0 || self.evolve.decay_min > 1.0 {
+            bail!("evolve.decay_min must be in [0, 1]");
+        }
+        if !self.evolve.decay_max.is_finite() || self.evolve.decay_max < 0.0 || self.evolve.decay_max > 1.0 {
+            bail!("evolve.decay_max must be in [0, 1]");
+        }
+        if !(self.evolve.decay_min < self.evolve.decay_max) {
+            bail!("evolve.decay_min must be < decay_max");
+        }
+        // review F11: freq_init seeds the per-byte frequency table that the
+        // η/normalization LUTs divide by (freq + 0.01 / + 0.05 under a
+        // square root) — freq_init < 0 makes that square root NaN and
+        // poisons training. is_finite() is explicit for the same
+        // comparison-always-false reason as above (NaN would otherwise slip
+        // both range arms and poison the LUTs); 0 is excluded because a
+        // frequency can only grow above 0 after a byte's first use, and the
+        // spec range is (0, 1].
+        if !self.freq_init.is_finite() || self.freq_init <= 0.0 || self.freq_init > 1.0 {
+            bail!("freq_init must be in (0, 1]");
+        }
+        // review F11: NaN thresholds compare false everywhere. θ_split /
+        // θ_corr NaN silently stops evolution (no candidate ever passes the
+        // filter); weak_w/weak_t NaN silently stops weak-edge aging; σ NaN
+        // poisons the mitosis decay mutation into NaN.
+        for (name, v) in [
+            ("evolve.theta_split", self.evolve.theta_split),
+            ("evolve.theta_corr", self.evolve.theta_corr),
+            ("evolve.weak_w", self.evolve.weak_w),
+            ("evolve.weak_t", self.evolve.weak_t),
+        ] {
+            if v.is_nan() {
+                bail!("{name} must not be NaN");
+            }
+        }
+        // review F11: NaN σ poisons the mitosis decay mutation into NaN
+        // (spread of the child's base_decay). Only NaN is rejected — σ = 0.
+        // (deterministic no-noise split) stays legal, negative σ is not
+        // covered by the review list and is left unvalidated.
+        if self.evolve.mitosis_decay_sigma.is_nan() {
+            bail!("evolve.mitosis_decay_sigma must not be NaN");
         }
         Ok(())
     }

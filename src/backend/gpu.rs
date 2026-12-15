@@ -24,13 +24,20 @@
 //!   tiny arguments, which the §5 nudge branch can amplify).
 //! * **Readbacks.** Only `k_readout_gather` (B×256 per step) plus evolve-
 //!   boundary pulls (D, three u32 counters, and the N×N matrices during
-//!   structural ops). No other CPU↔GPU sync on the hot path.
+//!   structural ops — batched into ONE encoder per mitosis, review F8).
+//!   No other CPU↔GPU sync on the hot path.
 //! * **Shader hygiene.** 16×16 tiles / 256 threads per workgroup (GEMM);
 //!   no dynamic allocation; WGSL validated by the naga front-end at build
 //!   and by an adapter-less unit test — errors surface as anyhow
 //!   diagnostics with naga's printed source spans before any dispatch.
 //!   ALL storage bindings are declared `read_write` so one shared bind-group
 //!   layout covers all 19 entry points (cheap pipelines, simple dispatches).
+//! * **Scaling (review F3/F10).** Device limits are demanded from the
+//!   adapter (wgpu defaults cap N at 5793 for bindings / 8193 for buffers —
+//!   the documented 8192 target was unreachable as shipped) and n_max >
+//!   65536 is refused outright (the flat u32 index space saturates at
+//!   exactly 2³²−1). n=65536 is the hard ceiling of the dense f32 layout
+//!   (~160 GiB of tensors — no adapter fits it; see review §4).
 
 use super::{Backend, EvolveReport, MatrixSnapshot, RefractoryMode, StateSnapshot};
 use crate::config::{EvolveParams, SimConfig};
@@ -149,6 +156,25 @@ enum Kernel {
 }
 const NUM_KERNELS: usize = 23;
 const UNIFORM_SLICE: u64 = 256;
+
+/// Review F10: the flat `i*n + j` u32 index space used by every N×N kernel
+/// saturates at exactly 2³²−1 for n = 65536 (beyond it, indexing wraps
+/// silently instead of erroring). This is the hard n_max ceiling of the
+/// backend; `acquire` refuses anything above it.
+pub const N_MAX_INDEX_CEILING: usize = 65_536;
+
+/// Bytes of one N×N f32 tensor (the value the device limits must cover —
+/// review F3; every N×N tensor is bound whole with `size: None`).
+pub fn nmax_tensor_bytes(n: usize) -> u64 {
+    4u64 * n as u64 * n as u64
+}
+
+/// The largest n_max whose N×N f32 tensor still fits BOTH adapter caps
+/// (buffer allocation + storage binding) — review F3. Exposed for tests:
+/// the scaling story's "largest feasible n" diagnostic comes from here.
+pub(crate) fn largest_feasible_n(max_buffer_size: u64, max_binding: u64) -> usize {
+    (max_buffer_size.min(max_binding) / 4).isqrt() as usize
+}
 
 const KERNEL_ENTRY: [&str; NUM_KERNELS] = [
     "k_mem_shift",
@@ -276,6 +302,10 @@ pub struct GpuBackend {
     d_staging: wgpu::Buffer,
     counters_staging: wgpu::Buffer,
     scratch_staging: wgpu::Buffer,
+    /// Four 256-B-aligned N×N tensor slots for the batched structural
+    /// readback (review F8: one submit per mitosis instead of four). Sized
+    /// 4·ceil256(4N²) bytes at build; only used by `apply_mitosis`.
+    mitosis_staging: wgpu::Buffer,
 
     /// Inputs of the previous step call (refractory mode `Previous` inside
     /// `infer_step`, whose §7 signature has no prev_inputs — like the CPU).
@@ -286,17 +316,57 @@ pub struct GpuBackend {
 }
 
 impl GpuBackend {
-    fn acquire() -> Result<(wgpu::Device, wgpu::Queue)> {
+    /// Adapter/device acquisition. Review F3 + F10: wgpu's default limits
+    /// (128 MiB storage-binding cap / 256 MiB buffer cap) make any N×N f32
+    /// tensor over 128 MiB UNBINDABLE (N ≥ 5793) and buffers over 256 MiB
+    /// UNALLOCATABLE (N ≥ 8193) — the documented 8192 scaling target was
+    /// silently unreachable, and `--backend auto` hid the failure as a CPU
+    /// fallback (review F14). The limits are now demanded FROM THE ADAPTER:
+    /// any adapter cap below what the requested size needs fails LOUDLY with
+    /// the byte math in the message instead of silently degrading.
+    fn acquire(n: usize) -> Result<(wgpu::Device, wgpu::Queue)> {
+        // Review F10: the flat `i*n + j` u32 index space saturates at exactly
+        // 2³²−1 for n = 65536. Beyond that, every N×N kernel's index math
+        // silently wraps (no error — just wrong answers), so it is refused
+        // here before any buffer can be created.
+        anyhow::ensure!(
+            n <= N_MAX_INDEX_CEILING,
+            "n_max = {n} exceeds the u32 index space (flat i*n+j saturates at \
+             n = {N_MAX_INDEX_CEILING}); n_max ≤ {N_MAX_INDEX_CEILING} is the hard \
+             ceiling of this backend"
+        );
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
             &instance, None,
         ))
         .ok_or_else(|| anyhow!("no WebGPU adapter found — use --backend cpu"))?;
+        let caps = adapter.limits();
+        // Every N×N tensor is bound whole (bind groups use `size: None`), so
+        // the binding limit must cover a full 4·n² tensor; the same value
+        // must also be allocatable as one buffer.
+        let need = nmax_tensor_bytes(n);
+        let max_bind64 = u64::from(caps.max_storage_buffer_binding_size);
+        if caps.max_buffer_size < need || max_bind64 < need {
+            anyhow::bail!(
+                "n_max = {n} needs {need} bytes per N×N f32 tensor, but the adapter \
+                 caps are max_buffer_size = {max_buf} and max_storage_buffer_binding_size \
+                 = {max_bind}; the largest feasible n on this adapter is {best_n} \
+                 (use --backend cpu or a smaller n_max)",
+                need = need,
+                max_buf = caps.max_buffer_size,
+                max_bind = max_bind64,
+                best_n = largest_feasible_n(caps.max_buffer_size, max_bind64),
+            );
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("teen3-gpu-backend"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: wgpu::Limits {
+                    max_buffer_size: caps.max_buffer_size,
+                    max_storage_buffer_binding_size: caps.max_storage_buffer_binding_size,
+                    ..wgpu::Limits::default()
+                },
                 memory_hints: wgpu::MemoryHints::default(),
             },
             None,
@@ -372,9 +442,60 @@ impl GpuBackend {
         self.device.poll(wgpu::Maintain::Wait);
     }
 
+    /// Mapped readback of an ALREADY-COPIED staging range (map → wait → copy
+    /// out → unmap). `start` is the range offset inside `staging` (must be
+    /// 256-B-aligned — the WebGPU map-alignment contract — and
+    /// `start + bytes` must stay inside the buffer). Review M11: a failed map
+    /// is an error (the old code swallowed it), and the mapped slice must
+    /// match `out` EXACTLY — short reads used to be silently truncated, which
+    /// desynchronized CPU-side mirrors without any diagnostic.
+    fn read_mapped_slice(
+        device: &wgpu::Device,
+        staging: &wgpu::Buffer,
+        start: u64,
+        bytes: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            out.len() as u64 == bytes,
+            "readback buffer length {} bytes != {bytes} staging bytes",
+            out.len()
+        );
+        assert_eq!(start % 256, 0, "mapped range start must be 256-B aligned");
+        let slice = staging.slice(start..start + bytes);
+        // map_async's callback is 'static — it reports through a channel so
+        // the real result (incl. the map error) is propagated.
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
+        slice.map_async(MapMode::Read, move |r| {
+            let _ = tx.send(r.map_err(|e| e.to_string()));
+        });
+        device.poll(wgpu::Maintain::Wait);
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => anyhow::bail!("staging buffer map failed: {e}"),
+            Err(_) => anyhow::bail!("staging buffer map callback never ran"),
+        }
+        let view = slice.get_mapped_range();
+        let verdict = if view.len() == out.len() {
+            out.copy_from_slice(&view);
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "readback length mismatch: mapped {} bytes, expected {}",
+                view.len(),
+                out.len()
+            ))
+        };
+        drop(view);
+        staging.unmap();
+        verdict
+    }
+
     /// Mapped readback of `bytes` from `src` (copy → wait → map → copy out).
-    /// An associated function (not a method) so `src` and the staging buffer
-    /// can be borrowed independently of `&mut self` (wgpu handles are
+    /// Review M11: returns `Result` (the map error is no longer swallowed and
+    /// length mismatches are loud, see `read_mapped_slice`). An associated
+    /// function (not a method) so `src` and the staging buffer can be
+    /// borrowed independently of `&mut self` (wgpu handles are
     /// interior-mutable; only device/queue are borrowed, once up front).
     fn read_via(
         device: &wgpu::Device,
@@ -383,7 +504,7 @@ impl GpuBackend {
         staging: &wgpu::Buffer,
         bytes: u64,
         out: &mut [u8],
-    ) {
+    ) -> Result<()> {
         {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: None,
@@ -391,15 +512,7 @@ impl GpuBackend {
             enc.copy_buffer_to_buffer(src, 0, staging, 0, bytes);
             queue.submit(Some(enc.finish()));
         }
-        let slice = staging.slice(..bytes);
-        slice.map_async(MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        {
-            let view = slice.get_mapped_range();
-            let len = out.len().min(view.len());
-            out[..len].copy_from_slice(&view[..len]);
-        }
-        staging.unmap();
+        Self::read_mapped_slice(device, staging, 0, bytes, out)
     }
 
     fn read_u32x3_counters(&mut self) -> Result<[u32; 3]> {
@@ -411,7 +524,7 @@ impl GpuBackend {
             &self.counters_staging,
             12,
             &mut raw,
-        );
+        )?;
         let w: &[u32; 3] = bytemuck::from_bytes(&raw);
         Ok(*w)
     }
@@ -426,7 +539,7 @@ impl GpuBackend {
             &self.d_staging,
             bytes,
             &mut raw[..],
-        );
+        )?;
         Ok(bytemuck::cast_slice(&raw).to_vec())
     }
 
@@ -598,7 +711,7 @@ impl Backend for GpuBackend {
         let nn = n * n;
         let bn = b * n;
 
-        let (device, queue) = GpuBackend::acquire()?;
+        let (device, queue) = GpuBackend::acquire(n)?;
 
         // ---- module + one pipeline per entry point ----
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -750,6 +863,13 @@ impl Backend for GpuBackend {
             (nn.max(bn) * 4) as u64,
             Some("scratch-staging (mat/state reads, structural uploads)"),
         );
+        // Review F8: four 256-B-aligned N×N slots for the batched mitosis
+        // readback (W/T/M_edge/age copied in ONE submit, then mapped per
+        // slot). 4·ceil256(4N²) bytes of host-visible staging.
+        let mitosis_staging = staging(
+            4 * ((nn * 4 + 255) / 256 * 256) as u64,
+            Some("mitosis-staging (4 N×N slots, batched structural reads)"),
+        );
 
         // ---- bind groups (all 8 storage slots always bound) ----
         let dummy = mk(16, BufferUsages::STORAGE | BufferUsages::COPY_DST, Some("unbound-slot-dummy"));
@@ -802,12 +922,19 @@ impl Backend for GpuBackend {
             bg(&[&l.s, &l.s_free, &l.targets]),
             bg(&[&l.s_clamped, &l.s_free, &l.s_old, &l.eta, &l.g1, &l.g2, &l.g3, &l.g4]),
             bg(&[&l.g1, &l.g2, &l.dw]),
-            bg(&[&l.w, &l.dw, &l.m_edge]),
+            // Review F1: k_hebb_apply_w now maintains W_eff incrementally —
+            // the w_eff buffer is bound at slot 4 so the kernel's masked-in
+            // dual-orientation writes land in the real tensor (binding the
+            // 16-byte dummy here silently dropped them).
+            bg(&[&l.w, &l.dw, &l.m_edge, &l.w_eff]),
             bg(&[&l.t, &l.dt, &l.m_edge]),
             bg(&[&l.s_clamped, &l.s_free, &l.norm, &l.d]),
             bg(&[&l.c, &l.m_edge, &l.node_meta, &l.syn_dec]),
             bg(&[&l.c, &l.syn_dec, &l.m_edge, &l.t, &l.counters]),
-            bg(&[&l.w, &l.t, &l.m_edge, &l.age, &l.counters]),
+            // Review F1: k_prune zeroes W_eff at its kill sites too — the
+            // w_eff buffer replaces the dummy at slot 6 (see
+            // k_prune's pr_we binding in teen3.wgsl).
+            bg(&[&l.w, &l.t, &l.m_edge, &l.age, &l.counters, &l.w_eff]),
             bg(&[&l.m_edge, &l.node_meta, &l.iso_dec]),
             bg(&[&l.iso_dec, &l.node_meta, &l.d, &l.w, &l.t, &l.m_edge, &l.age, &l.counters]),
             bg(&[&l.w, &l.m_edge, &l.w_eff]),
@@ -835,6 +962,7 @@ impl Backend for GpuBackend {
             d_staging,
             counters_staging,
             scratch_staging,
+            mitosis_staging,
             last_inputs: vec![0u8; b],
             syn_salt: 0,
         })
@@ -916,22 +1044,64 @@ impl Backend for GpuBackend {
             return Ok(());
         }
 
-        // ---- STRUCTURAL OPS = CPU-DECIDED UPLOADS (documented design):
-        // WGSL has no u64, and the mitosis split must be bit-identical to the
-        // CPU's splitmix64 decisions, so the affected tensors are read back,
-        // mutated with the SHARED topology helper in Rust, and uploaded.
+        // ---- STRUCTURAL OPS = CPU-DECIDED UPLOADS (design unchanged): WGSL
+        // has no u64, and the mitosis split's per-pair decisions are
+        // SEQUENTIAL in the evolving mask state (`mitosis_split_row` hashes
+        // row `parent` against the mask as mutated by all earlier pairs of
+        // the same call — a single concurrent device dispatch keyed on
+        // pre-call state or pre-uploaded decision bits cannot reproduce them
+        // bit-exactly), so the affected tensors are read back and patched
+        // with the SHARED topology helper in Rust.
+        // Review F8: the four tensor copies + the D copy ride in ONE encoder
+        // (one submit / one poll-wait instead of four), then each tensor's
+        // dedicated staging slot is mapped and copied out (maps only — no
+        // extra submits). A dedicated `mitosis_staging` buffer with four
+        // 256-aligned tensor slots carries the batched copies (the old path
+        // reused ONE staging buffer for four separate submit+wait cycles).
         let bytes = (self.n * self.n * 4) as u64;
+        let stride = (bytes + 255) / 256 * 256; // 256-B map alignment per slot
         let dbytes = (self.n * 4) as u64;
         let mut w_raw = vec![0u8; bytes as usize];
         let mut t_raw = vec![0u8; bytes as usize];
         let mut m_raw = vec![0u8; bytes as usize];
         let mut age_raw = vec![0u8; bytes as usize];
         let mut d_raw = vec![0u8; dbytes as usize];
-        GpuBackend::read_via(&self.device, &self.queue, &self.bufs.w, &self.scratch_staging, bytes, &mut w_raw);
-        GpuBackend::read_via(&self.device, &self.queue, &self.bufs.t, &self.scratch_staging, bytes, &mut t_raw);
-        GpuBackend::read_via(&self.device, &self.queue, &self.bufs.m_edge, &self.scratch_staging, bytes, &mut m_raw);
-        GpuBackend::read_via(&self.device, &self.queue, &self.bufs.age, &self.scratch_staging, bytes, &mut age_raw);
-        GpuBackend::read_via(&self.device, &self.queue, &self.bufs.d, &self.d_staging, dbytes, &mut d_raw);
+        {
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("teen3-mitosis-read"),
+                });
+            let copies: [(&wgpu::Buffer, u64); 4] = [
+                (&self.bufs.w, 0),
+                (&self.bufs.t, stride),
+                (&self.bufs.m_edge, 2 * stride),
+                (&self.bufs.age, 3 * stride),
+            ];
+            for (src, off) in copies.into_iter() {
+                enc.copy_buffer_to_buffer(src, 0, &self.mitosis_staging, off, bytes);
+            }
+            enc.copy_buffer_to_buffer(&self.bufs.d, 0, &self.d_staging, 0, dbytes);
+            self.queue.submit(Some(enc.finish()));
+            self.device.poll(wgpu::Maintain::Wait);
+            for (out, (_, off)) in [
+                &mut w_raw, &mut t_raw, &mut m_raw, &mut age_raw,
+            ]
+            .into_iter()
+            .zip(copies.into_iter())
+            {
+                // Map + copy-out only (the copies already landed); no
+                // additional submits (review F8).
+                GpuBackend::read_mapped_slice(
+                    &self.device,
+                    &self.mitosis_staging,
+                    off,
+                    bytes,
+                    out.as_mut_slice(),
+                )?;
+            }
+            GpuBackend::read_mapped_slice(&self.device, &self.d_staging, 0, dbytes, &mut d_raw)?;
+        }
         let (mut w_v, mut t_v, mut m_v, mut age_v, mut d_v): (
             Vec<f32>,
             Vec<f32>,
@@ -945,6 +1115,8 @@ impl Backend for GpuBackend {
             bytemuck::cast_slice(&age_raw).to_vec(),
             bytemuck::cast_slice(&d_raw).to_vec(),
         );
+        // The SHARED structural body decides per-pair against the live mask
+        // state (sequential semantics; bit-identical to the CPU backend).
         super::topo_ops::mitosis_apply(
             self.n, pairs, &mut w_v, &mut t_v, &mut m_v, &mut age_v, &mut d_v,
         )?;
@@ -998,6 +1170,13 @@ impl Backend for GpuBackend {
         );
         self.stage_sim(Kernel::IsoDecide, base, true);
         self.stage_sim(Kernel::IsoApply, base, true);
+        // Review F2: the WEff slot MUST be staged with the others — the
+        // staging area is zeroed by run_cycle before every call, so an
+        // unstaged slice leaves the k_w_eff dispatch reading n = 0 and the
+        // rebuild silently no-ops (stale masked-out ghost values feed the
+        // next relaxation). The CPU rebuilds unconditionally after every
+        // mutation (cpu.rs); this makes the GPU do the same.
+        self.stage_sim(Kernel::WEff, base, true);
 
         // ---- reset evolve counters (bridges, pruned, killed) ----
         self.queue
@@ -1038,10 +1217,16 @@ impl Backend for GpuBackend {
         // ---- readback the evolve counters (bridges, pruned, killed) ----
         let counts = self.read_u32x3_counters()?;
 
+        // ENGINE F5 EDIT: `killed_ids` added to the shared EvolveReport; the
+        // GPU backend cannot report ids yet (u32 counters carry only counts),
+        // so it reports the empty id list engine-side behavior documents.
+        // Id-readback remains with the GPU-kernel agent (k_iso_apply uses
+        // atomicAdd only; adding an id log is a buffer-layout change).
         Ok(EvolveReport {
             bridges: counts[0] as usize,
             pruned_edges: counts[1] as usize,
             killed_nodes: counts[2] as usize,
+            killed_ids: Vec::new(),
         })
     }
 
@@ -1084,16 +1269,16 @@ impl Backend for GpuBackend {
         match w {
             StateSnapshot::Live => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.s, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             StateSnapshot::Old => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.s_old, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             StateSnapshot::Free => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.s_free, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             StateSnapshot::Clamped => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.s_clamped, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
         }
         Ok(bytemuck::cast_slice(&raw).to_vec())
     }
@@ -1104,16 +1289,21 @@ impl Backend for GpuBackend {
         match w {
             MatrixSnapshot::W => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.w, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             MatrixSnapshot::T => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.t, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             MatrixSnapshot::MEdge => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.m_edge, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
             MatrixSnapshot::Age => GpuBackend::read_via(
                 &self.device, &self.queue, &self.bufs.age, &self.scratch_staging, bytes, &mut raw,
-            ),
+            )?,
+            // Review F1 parity pin: read the DEVICE's W_eff (the thing the
+            // incremental maintenance + rebuild keep equal to W ⊙ M_edge).
+            MatrixSnapshot::WEff => GpuBackend::read_via(
+                &self.device, &self.queue, &self.bufs.w_eff, &self.scratch_staging, bytes, &mut raw,
+            )?,
         }
         Ok(bytemuck::cast_slice(&raw).to_vec())
     }
@@ -1128,6 +1318,127 @@ impl Backend for GpuBackend {
 #[cfg(test)]
 mod private_tests {
     use super::*;
+
+    /// Review F3/F10 — pure limit math pinned: the tensor byte formula, the
+    /// largest-feasible-n derivation and the index ceiling. These would have
+    /// caught the "device limits left at wgpu defaults" defect class without
+    /// any adapter (the live scaling behavior is covered by acquire()).
+    #[test]
+    fn scaling_limit_math_f3_f10() {
+        // 4·n² bytes per N×N f32 tensor: exact at the review's threshold rows.
+        assert_eq!(nmax_tensor_bytes(2048), 16 * 1024 * 1024);
+        assert_eq!(nmax_tensor_bytes(5793), 134_235_396); // > 128 MiB = 134_217_728
+        assert_eq!(nmax_tensor_bytes(5792), 134_189_056); // under the old cap (128 MiB = 134_217_728)
+        assert_eq!(nmax_tensor_bytes(8192), 256 * 1024 * 1024);
+        // Largest feasible n for given caps (review table's rungs).
+        // 128 MiB binding cap (wgpu default) ⇒ n = 5792, NOT 8192.
+        assert_eq!(largest_feasible_n(256 * 1024 * 1024, 128 * 1024 * 1024), 5792);
+        // 256 MiB both ⇒ 8192.
+        assert_eq!(largest_feasible_n(256 * 1024 * 1024, 256 * 1024 * 1024), 8192);
+        // 4 GiB binding cap (typical Vulkan/DX12) ⇒ 32768.
+        assert_eq!(
+            largest_feasible_n(8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024),
+            32_768
+        );
+        // Index ceiling: 65536² − 1 = u32::MAX exactly.
+        assert_eq!(
+            (N_MAX_INDEX_CEILING as u64 * N_MAX_INDEX_CEILING as u64) - 1,
+            u32::MAX as u64
+        );
+        assert_eq!(nmax_tensor_bytes(N_MAX_INDEX_CEILING), 4u64 << 32);
+    }
+
+    /// Review F1 — THE pin that would have caught the stale-W_eff defect:
+    /// after ≥ 2 TRAIN steps (no evolve ⇒ no `k_w_eff` rebuild ran in the
+    /// cycle), the GPU's `W_eff` must equal `W ⊙ M_edge` bit-exactly. Before
+    /// the fix, `k_hebb_apply_w` moved `W` while the relaxation kept reading
+    /// the init-frozen `W_eff`, and this assertion failed from step 2 on.
+    /// (The evolve-path rebuild makes (b) pass by construction; (a) can ONLY
+    /// pass via the incremental maintenance in `k_hebb_apply_w`.)
+    #[test]
+    fn w_eff_tracks_w_after_hebbian_updates_without_a_rebuild_f1() {
+        use crate::backend::StateSnapshot as SS;
+        use crate::config::SimConfig;
+        use crate::data::ByteSampler;
+        use crate::topology::init_graph;
+
+        let cfg = SimConfig {
+            n_max: 320,
+            n_init: 64,
+            batch: 2,
+            k_free: 5,
+            k_clamp: 3,
+            seed: 42,
+            ..SimConfig::default()
+        };
+        let corpus = b"Am Waldesrand steht ein alter Brunnen. Jeden Morgen kommt der Mueller vorbei\
+            und gruesst die Voegel im hohen Gras. Der Wind traeGT den Duft von nassem Laub\
+            ueber die Wiese, und irgendwo bellt ein Hund. \
+            "
+        .to_vec();
+        let n = cfg.n_max;
+        let (topo, _) = init_graph(cfg.seed, &cfg).unwrap();
+        let mut be = match GpuBackend::build(&cfg, &topo, cfg.seed) {
+            Ok(b) => b,
+            Err(_) => return, // no adapter ⇒ skip quietly
+        };
+        let sampler = ByteSampler::new(corpus, cfg.batch, cfg.seed);
+        let (prev, inputs, targets) =
+            (sampler.prev_inputs(), sampler.inputs(), sampler.targets());
+        let eta = vec![cfg.eta / (cfg.freq_init + 0.01).sqrt(); cfg.batch];
+        let norm = vec![1.0 / (cfg.freq_init + 0.05).sqrt(); cfg.batch];
+        let reset = vec![false; cfg.batch];
+
+        // (a) two train steps, NO evolve (no WEff rebuild anywhere in run_cycle).
+        be.train_step(&prev, &inputs, &targets, &eta, &norm, &reset).unwrap();
+        be.train_step(&inputs, &targets, &prev, &eta, &norm, &reset).unwrap();
+        let w = be.read_matrix(MatrixSnapshot::W).unwrap();
+        let w_eff = be.read_matrix(MatrixSnapshot::WEff).unwrap();
+        let m = be.read_matrix(MatrixSnapshot::MEdge).unwrap();
+        // Learning actually moved W (the test is not vacuous 0 == 0).
+        assert!(
+            w.iter().zip(&w_eff).any(|(&a, &b)| a != b || a != 0.0),
+            "W must be non-trivial after 2 steps for this pin to be meaningful"
+        );
+        let moving = w
+            .iter()
+            .zip(&w_eff)
+            .filter(|(&a, &b)| a != b)
+            .count();
+        let mut violations = 0usize;
+        for idx in 0..n * n {
+            let masked = m[idx];
+            // Invariant 3 (W ⊙ ¬M_edge == 0) must hold device-side.
+            if masked == 0.0 && w[idx] != 0.0 {
+                violations += 1;
+            }
+            // F1 pin: W_eff == W ⊙ M_edge bit-exactly (0/1 f32 multiply is exact).
+            let want = w[idx] * masked;
+            if w_eff[idx].to_bits() != want.to_bits() {
+                violations += 1;
+            }
+        }
+        assert_eq!(
+            violations, 0,
+            "W_eff must track W ⊙ M_edge after Hebbian updates \
+             (review F1; {moving} moving entries, {violations} violations)"
+        );
+
+        // (b) and it survives the evolve path (prune/kill zero sites + rebuild).
+        be.synaptogenesis_and_prune(&EvolveParams::default()).unwrap();
+        let w2 = be.read_matrix(MatrixSnapshot::W).unwrap();
+        let we2 = be.read_matrix(MatrixSnapshot::WEff).unwrap();
+        let m2 = be.read_matrix(MatrixSnapshot::MEdge).unwrap();
+        for idx in 0..n * n {
+            let want = w2[idx] * m2[idx];
+            assert_eq!(
+                we2[idx].to_bits(),
+                want.to_bits(),
+                "W_eff invariant broken at flat {idx} after evolve (review F1/F2)"
+            );
+        }
+        assert!(be.read_states(SS::Free).unwrap().iter().all(|v| v.is_finite()));
+    }
 
     /// Replicates the parity trainer's first step and cross-checks the GPU
     /// G/DW buffers against the §5-step-11 semantics recomputed from the
@@ -1221,7 +1532,8 @@ mod private_tests {
     ) -> Vec<f32> {
         let bytes = (words * 4) as u64;
         let mut raw = vec![0u8; bytes as usize];
-        GpuBackend::read_via(device, queue, src, staging, bytes, &mut raw);
+        GpuBackend::read_via(device, queue, src, staging, bytes, &mut raw)
+            .expect("test-probe readback must succeed on a healthy device");
         bytemuck::cast_slice(&raw).to_vec()
     }
 }

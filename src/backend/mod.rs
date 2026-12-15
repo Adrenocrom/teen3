@@ -32,10 +32,20 @@ pub enum MatrixSnapshot {
     T,
     MEdge,
     Age,
+    /// `W_eff` (review F1 parity pin: must equal `W ⊙ M_edge` at every
+    /// point in time, on the GPU by incremental maintenance + the evolve-path
+    /// rebuild). The CPU backend never reads `W_eff` on the relaxation path
+    /// (review F13) and its field is debug-gated, so the CPU arm mirrors the
+    /// masked W (bit-exact same value; in release builds the CPU's own
+    /// `w_eff` buffer is stale-by-design and NOT returned).
+    WEff,
 }
 
 /// Result of a `synaptogenesis_and_prune` sweep (ARCHITECTURE.md §6).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Note: `Copy` was dropped with review F5 (the additive `killed_ids` Vec);
+/// no consumer relied on value-copying the report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EvolveReport {
     /// New synaptogenesis bridges created.
     pub bridges: usize,
@@ -43,6 +53,15 @@ pub struct EvolveReport {
     pub pruned_edges: usize,
     /// Hidden nodes killed (isolated) by pruning.
     pub killed_nodes: usize,
+    /// Node ids behind [`Self::killed_nodes`] (review F5). The backend's
+    /// prune sweep mutates its OWN `m_node` mirror (topo_ops::isolated_fixpoint
+    /// / WGSL `k_iso_apply`) and zeroes killed nodes' dissonance; the engine
+    /// mirrors EXACTLY these deaths into its `Topology` before the final
+    /// `sync_topo` so pushed metadata stops resurrecting zombied slots
+    /// (growth-capacity leak + per-evolve re-kill inflation).
+    /// Empty from backends that cannot report ids yet (GPU id-readback
+    /// pending) — engine behavior for those is unchanged until ids land.
+    pub killed_ids: Vec<usize>,
 }
 
 /// Backend contract (binding for Phase B).

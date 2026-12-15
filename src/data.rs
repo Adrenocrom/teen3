@@ -90,14 +90,33 @@ pub struct ByteSampler {
     corpus: Vec<u8>,
     /// Absolute position of each stream's next input byte within `corpus`.
     cursor: Vec<usize>,
+    /// Total bytes consumed (streams advance in lockstep, so one counter
+    /// covers all). Saturating; `usize` only ever grows via [`Self::advance`].
+    /// review M9: `prev_inputs` is only defined once a byte HAS been read
+    /// (the refractory `Previous` mode keys on it); before that there is no
+    /// "previous byte", and the bare modulo wrap `corpus[len-1]` would hand
+    /// the network a never-presented byte. See [`Self::prev_inputs`].
+    steps: usize,
 }
 
 impl ByteSampler {
     /// Deterministic construction: stream `b` starts at a (b+1)-th-of-corpus
     /// spread offset with a seeded pseudo-random jitter.
+    ///
+    /// review M9 decision — documented panic instead of an error return: the
+    /// assertion can only fire on genuine library misuse (empty corpus), and
+    /// every internal path already guarantees non-emptiness (`data::load_corpus_file`/
+    /// `load_or_generate` validate the file; `Trainer::from_config` receives a
+    /// resolved corpus; the CLI rejects empty corpora). A `Result` here would
+    /// ripple a breaking signature change through ~30 call sites across the
+    /// engine/CLI/tests for an unproducible condition. The precondition is
+    /// pinned by these explicit messages so a violation fails loudly and locally.
     pub fn new(corpus: Vec<u8>, batch: usize, seed: u64) -> Self {
-        assert!(batch >= 1, "batch must be >= 1");
-        assert!(!corpus.is_empty(), "corpus must be non-empty");
+        assert!(batch >= 1, "ByteSampler::new: batch must be >= 1, got {batch}");
+        assert!(
+            !corpus.is_empty(),
+            "ByteSampler::new: corpus must be non-empty (resolve via data::load_or_generate or validate the file)"
+        );
         let mut rng = ChaCha20Rng::seed_from_u64(seed ^ 0xC0FF_EEBE_BA11_0001);
         let len = corpus.len();
         let mut cursor = Vec::with_capacity(batch);
@@ -110,17 +129,25 @@ impl ByteSampler {
             };
             cursor.push((base as usize + jitter) % len);
         }
-        Self { corpus, cursor }
+        Self { corpus, cursor, steps: 0 }
     }
 
-    /// Exact-offset constructor (used by tests): stream `b` starts at
-    /// `offset(b) % len`.
+    /// Exact-offset constructor (used by tests and the checkpoint-resume
+    /// path): stream `b` starts at `offset(b) % len`.
+    ///
+    /// review M9: history *before* these offsets is unknown to the sampler,
+    /// so it conservatively marks the sampler as already consuming
+    /// (`steps = usize::MAX` sentinel) and [`Self::prev_inputs`] always uses
+    /// the modulo formula — resumed runs keep the bit-exact pre-save
+    /// refractory `Previous` semantics instead of seeing the fresh-step
+    /// neutral value. Fresh runs use [`Self::new`], where the step-0 neutral
+    /// applies.
     pub fn with_offsets(corpus: Vec<u8>, offsets: &[usize]) -> Self {
         assert!(!offsets.is_empty(), "at least one stream");
         assert!(!corpus.is_empty(), "corpus must be non-empty");
         let len = corpus.len();
         let cursor = offsets.iter().map(|&o| o % len).collect();
-        Self { corpus, cursor }
+        Self { corpus, cursor, steps: usize::MAX }
     }
 
     pub fn corpus_len(&self) -> usize {
@@ -152,10 +179,26 @@ impl ByteSampler {
     /// Previous inputs `b_{t-1}` per stream (the byte each stream read in the
     /// preceding cycle; cursor position is already advanced past it, so it is
     /// `corpus[cursor-1]` with wrap-around). Used by refractory mode `Previous`.
+    ///
+    /// review M9: only consumed in `Previous` mode. On the *fresh* first step
+    /// (`new`-constructed sampler, no byte consumed yet) there IS no previous
+    /// byte — the modulo wrap would hand the network `corpus[len-1]`, a byte
+    /// that was never presented to these streams. That first step now uses the
+    /// defined neutral value `0u8` (NUL): it matches the backend's own
+    /// initialization convention (CPU `last_inputs` and GPU `prev_inputs`
+    /// buffers start zeroed, so the neutral equals what an uninitialized
+    /// state already meant) and is a real, keyable byte. From step 1 on, the
+    /// modulo semantics are unchanged. `with_offsets`-constructed samplers
+    /// (tests, checkpoint resume) skip the neutral — their pre-offset history
+    /// is unknown-by-design, so the modulo formula stays authoritative there.
     pub fn prev_inputs(&self) -> Vec<u8> {
+        let len = self.corpus.len();
+        if self.steps == 0 {
+            return vec![0u8; self.cursor.len()];
+        }
         self.cursor
             .iter()
-            .map(|&c| self.corpus[(c + self.corpus.len() - 1) % self.corpus.len()])
+            .map(|&c| self.corpus[(c + len - 1) % len])
             .collect()
     }
 
@@ -165,6 +208,7 @@ impl ByteSampler {
         for c in self.cursor.iter_mut() {
             *c = (*c + steps) % len;
         }
+        self.steps = self.steps.saturating_add(steps);
     }
 
     /// TBPTT reset flags: deterministic RNG; every `reset_every` steps a

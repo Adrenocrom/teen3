@@ -186,6 +186,19 @@ fn main() -> Result<()> {
                 continue_steps == 0 || load.is_some(),
                 "--continue-steps requires --load"
             );
+            // review M4: resume is CPU-only (`resume_cpu_trainer` rebuilds the
+            // CPU backend from the full-state section); an explicit non-CPU
+            // `--backend` together with `--load` used to be SILENTLY ignored
+            // (the backend string never reached the resume path). Error out
+            // with the CLI's own ensure style and the same hint text the
+            // snapshot-resume refusal uses.
+            if load.is_some() && backend != "cpu" {
+                anyhow::bail!(
+                    "--backend '{backend}' cannot be combined with --load: resume is CPU-only \
+                     (a GPU model cannot be resumed from a checkpoint — its state is \
+                     upload-maintained); train WITHOUT --load for GPU, or drop --backend"
+                );
+            }
             if (save.is_some() || save_every > 0) && backend != "cpu" {
                 eprintln!(
                     "teen3: warning: --save on backend '{backend}' writes a SNAPSHOT-ONLY \
@@ -285,7 +298,16 @@ fn main() -> Result<()> {
             let be = instantiate(&cfg, &topo, cfg.seed, &backend)?;
             let mut gen = Generator::new(cfg, be, &prompt)?;
             let out = gen.generate(bytes)?;
-            print!("{}", String::from_utf8_lossy(&out));
+            // review M5: the stream may legitimately END mid-UTF-8-character
+            // (the lookahead mask constrains only the NEXT byte); printing the
+            // full buffer with `from_utf8_lossy` appends a U+FFFD tail. The
+            // Generator exposes exactly how many trailing bytes belong to the
+            // incomplete character — trim them (lossy semantics stay for any
+            // genuinely broken INTERIOR byte, which the masker cannot produce
+            // but byte-exact prompt/prompt-file content could carry).
+            let tail = gen.incomplete_tail_len();
+            let printable = &out[..out.len().saturating_sub(tail)];
+            print!("{}", String::from_utf8_lossy(printable));
             println!();
         }
         Cmd::Bench {
@@ -346,17 +368,38 @@ fn main() -> Result<()> {
                 if large && be_name == "gpu" {
                     // Optional larger config (only when explicitly requested;
                     // keeps the default bench cheap on constrained machines).
+                    // review M6: the derived config must pass the same
+                    // validate() gate as every other path, and n_max×2 must
+                    // not silently overflow (usize wrapping) — checked_mul
+                    // + clean bail (unreachable in practice within the
+                    // validated config space, but the arm must not wrap).
+                    let n_max_large = n_max
+                        .checked_mul(2)
+                        .ok_or_else(|| anyhow::anyhow!("bench --large: n_max*2 ({n_max}·2) overflows usize"))?;
                     let cfg = SimConfig {
-                        n_max: n_max * 2,
+                        n_max: n_max_large,
                         batch,
                         seed,
                         ..SimConfig::default()
                     };
+                    cfg.validate().context("invalid large bench config")?;
                     let bytes = load_or_generate(None, &cfg)?;
                     let (topo, _) = init_graph(cfg.seed, &cfg)?;
                     let sampler = ByteSampler::new(bytes, cfg.batch, cfg.seed);
-                    let be = instantiate(&cfg, &topo, cfg.seed, be_name)
-                        .context("large-config bench backend")?;
+                    // review M6: apply the same graceful no-adapter grace the
+                    // small arm gets (a GPU that barely fit n_max will not fit
+                    // n_max×2 — that must not abort the whole bench).
+                    let be = match instantiate(&cfg, &topo, cfg.seed, be_name) {
+                        Ok(be) => be,
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            if msg.contains("no WebGPU adapter") {
+                                eprintln!("bench: backend '{be_name}' unavailable for the large config: {msg}");
+                                continue;
+                            }
+                            return Err(e.context(format!("large-config bench backend '{be_name}'")));
+                        }
+                    };
                     let mut trainer = Trainer::new(cfg, be, topo, sampler)?;
                     let t0 = std::time::Instant::now();
                     for _ in 0..steps {
@@ -368,7 +411,7 @@ fn main() -> Result<()> {
                     let d = t0.elapsed().as_secs_f64();
                     println!(
                         "bench: backend={be_name} (large n_max={}) {steps} steps in {d:.3}s = {:.2} steps/s",
-                        n_max * 2,
+                        n_max_large,
                         steps as f64 / d.max(1e-9),
                     );
                 }
@@ -424,21 +467,52 @@ fn parse_prompt(
         (Some(text), _, _) => text.as_bytes().to_vec(),
         (_, Some(path), _) => std::fs::read(&path)
             .with_context(|| format!("reading --prompt-file {}", path.display()))?,
-        (_, _, Some(hex)) => {
-            // Preserve the exact hex prompt parsing of --prompt-hex: strip
-            // whitespace/commas, then parse pairs of hex digits.
-            let cleaned: String = hex.chars().filter(|c| !c.is_whitespace() && *c != ',').collect();
-            anyhow::ensure!(cleaned.len() % 2 == 0, "prompt_hex must be even-length hex");
-            let mut out = Vec::new();
-            for i in (0..cleaned.len()).step_by(2) {
-                out.push(u8::from_str_radix(&cleaned[i..i + 2], 16)?);
-            }
-            out
-        }
+        (_, _, Some(hex)) => parse_prompt_hex(&hex)?,
         _ => b"Heute ".to_vec(),
     };
     anyhow::ensure!(!prompt.is_empty(), "prompt must be non-empty");
     Ok(prompt)
+}
+
+/// Parses `--prompt-hex` into prompt bytes (pure helper, unit-tested).
+///
+/// review F9: the old inline body filtered `!c.is_whitespace() && c != ','`
+/// — ANY other non-hex character survived into `cleaned`, whose byte length
+/// then drove a `&cleaned[i..i+2]` STR-slice loop that panicked at non-char
+/// boundaries (repro: `teen3 generate --prompt-hex "€€"`; '€' survives the
+/// filter, its 3 UTF-8 bytes make `cleaned.len()` 6, and `i=0` slices the
+/// middle of the character). Replacement: keep ONLY ASCII hex digits
+/// (whitespace/commas stay legal separators, exactly as today) and reject any
+/// other character with a clean argument error instead of a mid-character
+/// panic; the bytewise `chunks_exact(2)` loop cannot panic. Behaviour
+/// preserved: pure-hex input with whitespace/commas → same bytes; odd digit
+/// count → the same "prompt_hex must be even-length hex" error as before.
+fn parse_prompt_hex(hex: &str) -> Result<Vec<u8>> {
+    let mut cleaned = String::with_capacity(hex.len());
+    for c in hex.chars() {
+        if c.is_whitespace() || c == ',' {
+            continue; // documented separators
+        }
+        if !c.is_ascii_hexdigit() {
+            anyhow::bail!(
+                "prompt_hex: '{c}' is not a hex digit (expected byte pairs like \
+                 \"48 65 75 74 65\"; separators: whitespace or commas)"
+            );
+        }
+        cleaned.push(c);
+    }
+    anyhow::ensure!(cleaned.len() % 2 == 0, "prompt_hex must be even-length hex");
+    // review F9: parse byte PAIRS (never char slices — a panic-proof loop),
+    // arithmetic decode (same little-end-digit semantics as from_str_radix(16)).
+    Ok(cleaned
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+            (hi << 4) | lo
+        })
+        .collect())
 }
 
 /// Outcome of the CPU↔GPU comparison.
@@ -472,7 +546,10 @@ fn parity_run(
         // (deterministic: top-k of D over all live hiddens with cooldown 0).
         k_free: 5,
         k_clamp: 3,
-        topology_period: usize::MAX, // no auto-evolves; parity forces its own
+        // parity's "never auto-evolve" sentinel: u32::MAX expressed in the
+        // usize field — validate() (F11) rejects topology_period > u32::MAX
+        // (the cooldown tick is u32 math), so the sentinel stays representable.
+        topology_period: u32::MAX as usize, // no auto-evolves; parity forces its own
         evolve: teen3::config::EvolveParams {
             theta_split: -1.0,
             ..Default::default()
@@ -563,6 +640,64 @@ mod tests {
         // Commas are accepted separators (unchanged behaviour).
         let p = parse_prompt(None, None, Some("48,65".to_string())).expect("valid prompt");
         assert_eq!(p, b"He");
+    }
+
+    /// review F9 regression: non-hex Unicode input ("€€") must produce a clean
+    /// argument error — the old char-boundary slicing PANICKED (repro:
+    /// `teen3 generate --prompt-hex "€€"`). The pure helper
+    /// `parse_prompt_hex` is the extracted parse stage, so the panic path is
+    /// testable (exercised at the parser-fn level, CLI behaviour unchanged).
+    #[test]
+    fn hex_prompt_non_hex_unicode_is_a_clean_error_not_a_panic() {
+        // The exact repro from the review (3 UTF-8 bytes × 2 chars).
+        let e = parse_prompt(None, None, Some("€€".to_string()))
+            .err()
+            .expect("non-hex input must error, not panic");
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("not a hex digit"),
+            "error must name the offending input, got: {msg}"
+        );
+        // Other illegal characters that used to survive the filter.
+        for bad in ["zz", "48-65", "48=65", "48;65", "48.65"] {
+            assert!(
+                parse_prompt(None, None, Some(bad.to_string())).is_err(),
+                "'{bad}' must be rejected"
+            );
+        }
+        // And the byte-safe loop cannot panic on ANY char-boundary-hostile
+        // multi-byte input (previously a slicing panic).
+        assert!(parse_prompt_prompt_hex_direct("€€🦀🦀").is_err());
+    }
+
+    /// Direct unit access to the pure hex parser (bypasses the
+    /// n_source<=1 gate so every parse case is testable in isolation).
+    fn parse_prompt_prompt_hex_direct(hex: &str) -> anyhow::Result<Vec<u8>> {
+        parse_prompt_hex(hex)
+    }
+
+    /// --prompt-hex accepts the same inputs as before: pure hex digits with
+    /// (whitespace | comma) separators; every byte pair decodes exactly.
+    #[test]
+    fn hex_prompt_accepts_all_pure_hex_inputs_as_before() {
+        for (input, want) in [
+            ("48657274", &b"Hert"[..]),
+            ("48 65 72 74", b"Hert"),
+            ("48,65,72,74", b"Hert"),
+            ("  48  65  , 72\t74\n", b"Hert"),
+            ("0a0d", &[0x0a, 0x0d][..]),
+            ("ffAaBBcc", &[0xff, 0xaa, 0xbb, 0xcc][..]),
+        ] {
+            let got = parse_prompt(None, None, Some(input.to_string()))
+                .unwrap_or_else(|e| panic!("'{input}' must still parse: {e}"));
+            assert_eq!(got, want, "input '{input}'");
+        }
+        // Mixed-case digits: case-insensitive (from_str_radix semantics).
+        let got = parse_prompt_hex("aB").expect("valid");
+        assert_eq!(got[0], 0xab);
+        // Separators count as zero width; 1-digit odd length errors.
+        let e = parse_prompt_hex("f").err().expect("odd count");
+        assert!(e.to_string().contains("even-length"));
     }
 
     /// text and hex modes are equivalent for the same byte string.

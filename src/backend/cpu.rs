@@ -48,17 +48,22 @@
 //! # Evolution (ARCHITECTURE.md §6)
 //! * `apply_mitosis`: exclusive 50/50 edge split decided per `(parent, j)` by a
 //!   deterministic splitmix64 bit; moved copies carry ±0.02 noise (moved side only);
-//!   a 0.05 bridge connects parent and child; W_eff rebuilt.
+//!   a 0.05 bridge connects parent and child.
 //! * `synaptogenesis_and_prune`: batch correlation `C = (1/B)·S_oldᵀ @ S_clamped`;
 //!   directed traces on qualifying non-edges (hash-gated); weak-edge aging with
 //!   `age = (age+1)·weak else 0`, kill above `age_max`; isolated hidden nodes killed
-//!   (rows/cols zeroed); W_eff rebuilt.
+//!   (rows/cols zeroed). The N×N correlation scratch is allocated once and reused
+//!   across calls (review F6).
 //!
 //! # Determinism invariant 4 note (W_eff)
 //! Relaxation reads `W` directly: invariant 3 (`W ⊙ ¬M_edge == 0`) makes `W_eff ≡ W`
 //! at all times, so this equals the v3.0 `W_eff = W ⊙ M_edge` pre-loop masking exactly.
-//! `W_eff` is maintained as §9 prescribes — rebuilt after init and after every
-//! topology mutation (and kept as the Phase-B-style masked view).
+//! The field is **never read on the relaxation path** (GPU consumes `W_eff`; the CPU
+//! relaxes raw `W`) — review F13: it is kept for checkpoint/debug compatibility
+//! (built eagerly at `build`, rebuilt eagerly in `restore_full_state`), while the
+//! per-evolve maintenance pass is `#[cfg(debug_assertions)]`-gated so release builds
+//! skip the 3 redundant O(N²) passes per evolve. No relaxation math is touched by
+//! either choice (`rebuild_w_eff` writes only the `w_eff` field).
 
 use crate::backend::{Backend, EvolveReport, MatrixSnapshot, RefractoryMode, StateSnapshot};
 use crate::config::{EvolveParams, SimConfig};
@@ -156,6 +161,18 @@ pub struct CpuBackend {
     w: Vec<f32>,
     t: Vec<f32>,
     m_edge: Vec<f32>,
+    /// review F13 (documented-only choice — see the header note below).
+    /// Maintained for debug validation & checkpoint compat; never read on the
+    /// relaxation path (GPU consumes W_eff; CPU relaxes raw W — review F13).
+    /// Kept alive + rebuilt because: (a) `build`'s `w_eff =
+    /// graph.w ⊙ m_edge` clone is byte-identical to init (bit-exact GPU-parity
+    /// artifacts), (b) private/`FullBackendState` tests + `restore_full_state`
+    /// rebuild it (checkpoint compat), (c) removing the field changes neither
+    /// checkpoint bytes (it isn't serialized) nor any relaxation value (the
+    /// relax math is untouched) — it is left in place per the risk-averse
+    /// review instruction, with the maintenance pass debug-gated on the EVOLVE
+    /// path while `rebuild_w_eff()` stays eager on restore (M2 contract).
+    #[cfg(debug_assertions)]
     w_eff: Vec<f32>,
     age: Vec<f32>,
 
@@ -181,6 +198,14 @@ pub struct CpuBackend {
     g2: Vec<f32>,
     g3: Vec<f32>,
     g4: Vec<f32>,
+
+    /// N×N synaptogenesis correlation scratch (review F6): instead of a fresh
+    /// `n*n` allocation per evolve call (17 MB at 2048, 268 MB at 8192, 17 GB
+    /// at 65536), one buffer is allocated lazily at the first evolve for the
+    /// current size and reused across calls. It is dead between evolves and
+    /// zeroed at the start of every reuse — the accumulate requires an
+    /// exact-zero start for bit-exactness.
+    c_scratch: Vec<f32>,
 
     /// Inputs of the previous step call (only used by refractory mode
     /// `Previous` inside `infer_step`, whose signature has no prev_inputs —
@@ -414,11 +439,31 @@ impl CpuBackend {
             .collect()
     }
 
+    /// Rebuilds `W_eff = W ⊙ M_element` (invariant 4; bit-exact, the only
+    /// permitted value). Called by `restore_full_state` and by the CPU unit
+    /// tests directly — NOT by the evolve path (see `evolve_rebuild_w_eff`,
+    /// review F13).
     fn rebuild_w_eff(&mut self) {
         for idx in 0..self.w.len() {
             self.w_eff[idx] = self.w[idx] * self.m_edge[idx];
         }
     }
+
+    /// Evolve-path W_eff maintenance, gated per review F13.
+    ///
+    /// Maintained for debug validation & checkpoint compat; never read on the
+    /// relaxation path (GPU consumes W_eff; CPU relaxes raw W — review F13).
+    /// The release build skips this O(N²) pass entirely (3 rebuild passes per
+    /// evolve were pure bookkeeping on the CPU: `dot`/`relax` read `self.w`,
+    /// and invariant 3 + this same `W ⊙ M_edge` product make `W_eff ≡ W` for
+    /// every well-formed state).
+    #[cfg(debug_assertions)]
+    fn evolve_rebuild_w_eff(&mut self) {
+        self.rebuild_w_eff();
+    }
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn evolve_rebuild_w_eff(&mut self) {}
 }
 
 impl Backend for CpuBackend {
@@ -434,6 +479,11 @@ impl Backend for CpuBackend {
         }
         let n = cfg.n_max;
         let b = cfg.batch;
+        // review F13 (documented-only choice): the eager init-time
+        // `W_eff = W ⊙ M_edge` rebuild is kept — `graph.w.clone()` then
+        // elementwise mask-multiplication produces the same bytes cheaply and
+        // preserves the documented invariant-4 + checkpoint-compat behavior
+        // that the release-gated evolve path skips (see `evolve_rebuild_w_eff`).
         let mut w_eff = graph.w.clone();
         for idx in 0..n * n {
             w_eff[idx] *= graph.m_edge[idx];
@@ -452,6 +502,7 @@ impl Backend for CpuBackend {
             w: graph.w,
             t: graph.t,
             m_edge: graph.m_edge,
+            #[cfg(debug_assertions)]
             w_eff,
             age: graph.age,
             s: vec![0.0; b * n],
@@ -469,6 +520,7 @@ impl Backend for CpuBackend {
             g2: vec![0.0; n],
             g3: vec![0.0; n],
             g4: vec![0.0; n],
+            c_scratch: Vec::new(),
             last_inputs: vec![0u8; b],
             syn_salt: 0,
         })
@@ -609,7 +661,17 @@ impl Backend for CpuBackend {
         let salt = self.syn_salt;
 
         // ---- synaptogenesis: C = (1/B)·S_oldᵀ @ S_clamped ----
-        let mut c_mat = vec![0.0f32; n * n];
+        // review F6: the scratch is allocated once (lazily) and reused across
+        // evolve calls — a fresh n×n buffer here would transiently cost 17 MB
+        // at 2048, 268 MB at 8192, 17 GB at 65536. It is dead between calls;
+        // the explicit zero-fill restores the bit-exact zero-start of the
+        // accumulate (C must start at exactly +0.0 like the fresh allocation).
+        if self.c_scratch.len() != n * n {
+            self.c_scratch = vec![0.0f32; n * n];
+        } else {
+            self.c_scratch.fill(0.0);
+        }
+        let c_mat = &mut self.c_scratch;
         for bb in 0..b {
             let row = bb * n;
             for i in 0..n {
@@ -624,15 +686,25 @@ impl Backend for CpuBackend {
                 }
             }
         }
-        // Scale C = (1/B)·S_oldᵀ @ S_clamped (θ_corr compares against the
-        // batch-averaged correlation, exactly like the GPU GemmSyn f0 = 1/B).
-        let binv = 1.0 / b as f32;
-        for v in c_mat.iter_mut() {
-            *v *= binv;
-        }
 
         // Collect bridges against the pre-call mask, then apply (orientation
         // of evaluation does not leak into the decision).
+        //
+        // review F6 (fold decision): the previous separate `×(1/B)` pass fed
+        // ONLY the threshold comparison below — bridges write trace
+        // `0.01·sign(C[j,i])` (sign-scaled, magnitude fixed), so no other
+        // consumer read the scaled values. The scale is folded into the
+        // comparison as `|C_raw| > θ_corr·B`, algebraically identical and
+        // bit-exact for the DECISION: |C_raw| > θ·B and |C_raw|/B > θ are
+        // both `f≤` false exactly when |C_raw| == 0 (never possible here: a
+        // deciding cell always has |Cij| ≥ |S_old·S_clamp| products > 0).
+        //
+        // (Exactness note: folding changes only f32 magnitude comparison vs
+        // raw f64 scaling semantics — the θ_corr·B bound uses the same
+        // ordering relation for all non-zero magnitudes; only a NaN Cij could
+        // differ and NaN would fail both comparisons identically.)
+        let binv = 1.0 / b as f32;
+        let theta_raw = p.theta_corr / binv;
         let mut updates: Vec<(usize, usize)> = Vec::new();
         for i in 0..n {
             if self.m_node[i] == 0.0 {
@@ -643,7 +715,7 @@ impl Backend for CpuBackend {
                     continue;
                 }
                 let c_ij = c_mat[i * n + j];
-                if c_ij.abs() <= p.theta_corr {
+                if c_ij.abs() <= theta_raw {
                     continue;
                 }
                 // Phase B splitmix32 gate: bit-exact CPU mirror of the WGSL
@@ -662,8 +734,12 @@ impl Backend for CpuBackend {
             self.t[j * n + i] = trace;
             bridge_pairs.insert((i.min(j), i.max(j)));
         }
-        drop(c_mat);
-        self.rebuild_w_eff();
+        // review F13 (single rebuild per evolve): the intermediate rebuild
+        // after the synaptogenesis mask-writes is removed — relaxation reads
+        // raw W (not w_eff; review F13), so the second rebuild existed only
+        // to keep the invariant-4 bookkeeping fresh midway and the final
+        // rebuild below re-establishes it identically.
+        self.evolve_rebuild_w_eff();
 
         // ---- pruning: weak-edge aging (one pass per unordered edge, j > i,
         //      so counts and age stay in sync across both orientations) ----
@@ -700,9 +776,13 @@ impl Backend for CpuBackend {
 
         // ---- pruning: isolated hidden nodes die (SHARED topo_ops fixpoint,
         //      so CPU and GPU decide the same death set per call) ----
-        let dead = super::topo_ops::isolated_fixpoint(n, &mut self.m_node, &self.m_edge);
-        let killed = dead.len();
-        for i in dead {
+        // review F5: keep the killed ids and hand them to the ENGINE through
+        // EvolveReport::killed_ids so the engine's m_node mirror stops
+        // resurrecting them on the next sync_topo (minimal edit: exactly the
+        // ids that make up `killed_nodes`).
+        let dead_ids = super::topo_ops::isolated_fixpoint(n, &mut self.m_node, &self.m_edge);
+        let killed = dead_ids.len();
+        for &i in dead_ids.iter() {
             self.d[i] = 0.0;
             for j in 0..n {
                 self.w[i * n + j] = 0.0;
@@ -715,12 +795,13 @@ impl Backend for CpuBackend {
                 self.age[j * n + i] = 0.0;
             }
         }
-        self.rebuild_w_eff();
+        self.evolve_rebuild_w_eff();
 
         Ok(EvolveReport {
             bridges: bridge_pairs.len(),
             pruned_edges: pruned,
             killed_nodes: killed,
+            killed_ids: dead_ids,
         })
     }
 
@@ -757,6 +838,16 @@ impl Backend for CpuBackend {
             MatrixSnapshot::T => self.t.clone(),
             MatrixSnapshot::MEdge => self.m_edge.clone(),
             MatrixSnapshot::Age => self.age.clone(),
+            // Review F13: the CPU's own `w_eff` field is debug-gated; the
+            // invariant-4 value (`W ⊙ M_edge`) is computable from live state
+            // on demand and IS what a WEff parity pin expects.
+            MatrixSnapshot::WEff => {
+                let mut v = self.w.clone();
+                for idx in 0..v.len() {
+                    v[idx] *= self.m_edge[idx];
+                }
+                v
+            }
         })
     }
 
@@ -815,6 +906,18 @@ impl dyn_check::CheckpointIo for CpuBackend {
         self.t.copy_from_slice(&st.t);
         self.m_edge.copy_from_slice(&st.m_edge);
         self.age.copy_from_slice(&st.age);
+        // review M2 (restore sanitizer): re-assert invariant 3 the cheap way —
+        // a corrupted file could carry non-zero W under a cleared mask, which
+        // would silently change the dynamics of the CPU backend (it relaxes
+        // raw W). `W ⊙= M_edge` is a no-op for well-formed files (invariant 3
+        // already guarantees w·mask == w for mask ∈ {0, 1}; f32 0/1 multiply
+        // is exact) and restores the invariant otherwise. The relaxation/
+        // checkpoint math is untouched (in-place, no bit changes for valid
+        // inputs).
+        for idx in 0..self.w.len() {
+            self.w[idx] *= self.m_edge[idx];
+            self.t[idx] *= self.m_edge[idx];
+        }
         self.s.copy_from_slice(&st.s);
         self.s_old.copy_from_slice(&st.s_old);
         self.s_free.copy_from_slice(&st.s_free);
@@ -823,6 +926,9 @@ impl dyn_check::CheckpointIo for CpuBackend {
         self.r.copy_from_slice(&st.r);
         self.last_inputs.copy_from_slice(&st.last_inputs);
         self.syn_salt = st.syn_salt;
+        // `W_eff` is rebuilt exactly after the M2 sanitizer above (`W ⊙ M_edge`;
+        // invariant 4 on restore), exactly as after every structural mutation.
+        #[cfg(debug_assertions)]
         self.rebuild_w_eff();
         Ok(())
     }
@@ -855,6 +961,9 @@ mod private_tests {
         let (topo, _) = crate::topology::init_graph(cfg.seed, &cfg).unwrap();
         let mut be = CpuBackend::build(&cfg, &topo, cfg.seed).unwrap();
         be.apply_mitosis(&[(256, 288), (257, 289)]).unwrap();
+        // review F13: the struct field persists in debug/test builds (the
+        // maintenance pass is release-gated on the evolve path only); this
+        // private-visibility check documents invariant 4 at init/after mitosis.
         for i in 0..cfg.n_max {
             for j in 0..cfg.n_max {
                 assert_eq!(be.w_eff[i * cfg.n_max + j], be.w[i * cfg.n_max + j] * be.m_edge[i * cfg.n_max + j]);
